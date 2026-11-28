@@ -1,0 +1,139 @@
+import { body, param, query } from 'express-validator'
+import multer from 'multer'
+import path from 'node:path'
+import fs from 'node:fs'
+import crypto from 'node:crypto'
+import {
+  approveManualPayment,
+  confirmOrder,
+  createOrder,
+  getManualPaymentProof,
+  listAllOrders,
+  listMyOrders,
+  markRefunded,
+  rejectManualPayment,
+  submitManualPaymentProof,
+  updateOrderStatus,
+} from '../controllers/orderController.js'
+import { optionalAuth, requireAdmin, requireAuth } from '../middleware/authMiddleware.js'
+import asyncHandler from '../middleware/asyncHandler.js'
+import validateRequest from '../middleware/validateRequest.js'
+import { getPaymentSettings } from '../controllers/adminController.js'
+
+function validateCustomerDetails() {
+  return [
+    body('customerDetails.name').isString().trim().isLength({ min: 2, max: 80 }).withMessage('Enter your full name.'),
+    body('customerDetails.email').isEmail().normalizeEmail({ gmail_remove_dots: false }).withMessage('Enter a valid contact email.'),
+    body('customerDetails.phone').isString().trim().isLength({ min: 7, max: 30 }).withMessage('Enter a valid phone number.'),
+    body('shippingAddress.address').isString().trim().isLength({ min: 5, max: 200 }).withMessage('Enter a delivery address.'),
+    body('shippingAddress.city').isString().trim().isLength({ min: 2, max: 100 }).withMessage('Enter a city.'),
+  ]
+}
+
+const proofDirectory = path.resolve(process.cwd(), 'uploads', 'payment-proofs')
+fs.mkdirSync(proofDirectory, { recursive: true })
+const proofUpload = multer({
+  storage: multer.diskStorage({
+    destination: proofDirectory,
+    filename: (request, file, callback) => {
+      const extension = path.extname(file.originalname).toLowerCase()
+      callback(null, `${crypto.randomBytes(24).toString('hex')}${extension}`)
+    },
+  }),
+  limits: { fileSize: 5 * 1024 * 1024, files: 1 },
+  fileFilter: (request, file, callback) => {
+    callback(null, ['image/jpeg', 'image/png', 'image/webp'].includes(file.mimetype))
+  },
+})
+
+export function registerOrderRoutes(router) {
+  router.get('/payment-settings', asyncHandler(getPaymentSettings))
+  router.post('/:id/payment-proof',
+    optionalAuth,
+    param('id').isMongoId().withMessage('A valid order ID is required.'),
+    proofUpload.single('screenshot'),
+    body('reference').isString().trim().isLength({ min: 4, max: 120 }).withMessage('Enter the transfer reference number.'),
+    body('email').optional().isEmail().normalizeEmail({ gmail_remove_dots: false }),
+    validateRequest,
+    asyncHandler(submitManualPaymentProof),
+  )
+  router.put('/:id/payment/approve',
+    requireAuth,
+    requireAdmin,
+    param('id').isMongoId().withMessage('A valid order ID is required.'),
+    validateRequest,
+    asyncHandler(approveManualPayment),
+  )
+  router.put('/:id/payment/reject',
+    requireAuth,
+    requireAdmin,
+    param('id').isMongoId().withMessage('A valid order ID is required.'),
+    validateRequest,
+    asyncHandler(rejectManualPayment),
+  )
+  router.put('/:id/payment/refund',
+    requireAuth,
+    requireAdmin,
+    param('id').isMongoId().withMessage('A valid order ID is required.'),
+    validateRequest,
+    asyncHandler(markRefunded),
+  )
+  router.get('/:id/payment-proof',
+    requireAuth,
+    requireAdmin,
+    param('id').isMongoId().withMessage('A valid order ID is required.'),
+    validateRequest,
+    asyncHandler(getManualPaymentProof),
+  )
+  router.post('/',
+    optionalAuth,
+    (request, response, next) => {
+      const key = request.get('Idempotency-Key')
+      if (typeof key !== 'string' || key.trim().length < 16 || key.trim().length > 128 || !/^[A-Za-z0-9._:-]+$/.test(key.trim())) {
+        return response.status(400).json({ message: 'A valid Idempotency-Key header is required.' })
+      }
+      request.idempotencyKey = key.trim()
+      return next()
+    },
+    ...validateCustomerDetails(),
+    body('items').isArray({ min: 1, max: 20 }).withMessage('Add at least one product to your order.'),
+    body('items.*.productId').isString().trim().matches(/^(?:[a-f\d]{24}|[a-z0-9]+(?:-[a-z0-9]+)*)$/i).withMessage('A valid product ID is required.'),
+    body('items.*.quantity').isInt({ min: 1, max: 99 }).toInt().withMessage('Product quantity must be between 1 and 99.'),
+    validateRequest,
+    asyncHandler(createOrder),
+  )
+  router.get('/my-orders', requireAuth, asyncHandler(listMyOrders))
+  router.get('/',
+    requireAuth,
+    requireAdmin,
+    query('search').optional().isString().trim().isLength({ max: 100 }),
+    query('orderStatus').optional().isIn(['pending', 'confirmed', 'processing', 'shipped', 'delivered', 'cancelled']),
+    query('paymentStatus').optional().isIn(['pending', 'paid', 'failed', 'refunded']),
+    query('startDate').optional().isISO8601().withMessage('Enter a valid start date.'),
+    query('endDate').optional().isISO8601().withMessage('Enter a valid end date.'),
+    query('page').optional().isInt({ min: 1 }).toInt(),
+    query('limit').optional().isInt({ min: 1, max: 100 }).toInt(),
+    validateRequest,
+    asyncHandler(listAllOrders),
+  )
+  router.put('/:id/confirm',
+    requireAuth,
+    requireAdmin,
+    param('id').isMongoId().withMessage('A valid order ID is required.'),
+    body('deliveryDate')
+      .matches(/^\d{4}-\d{2}-\d{2}$/)
+      .isISO8601({ strict: true, strictSeparator: true })
+      .withMessage('Choose a valid delivery date.'),
+    validateRequest,
+    asyncHandler(confirmOrder),
+  )
+  router.put('/:id/status',
+    requireAuth,
+    requireAdmin,
+    param('id').isMongoId().withMessage('A valid order ID is required.'),
+    body('status').isIn(['pending', 'processing', 'shipped', 'delivered', 'cancelled']).withMessage('Choose a supported order status.'),
+    validateRequest,
+    asyncHandler(updateOrderStatus),
+  )
+  return router
+}

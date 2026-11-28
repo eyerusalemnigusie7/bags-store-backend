@@ -1,0 +1,424 @@
+import test, { after, before } from 'node:test'
+import assert from 'node:assert/strict'
+import jwt from 'jsonwebtoken'
+import mongoose from 'mongoose'
+import request from 'supertest'
+import { MongoMemoryReplSet } from 'mongodb-memory-server'
+import { createApp } from '../app.js'
+import { ensureCategoriesExist } from '../controllers/categoryController.js'
+import Category from '../models/Category.js'
+import Order from '../models/Order.js'
+import Product from '../models/Product.js'
+import User from '../models/User.js'
+
+process.env.JWT_SECRET = 'test-secret-that-is-long-enough-for-jwt-signing'
+process.env.SHIPPING_FEE = '12'
+process.env.FREE_SHIPPING_THRESHOLD = '150'
+
+let database
+let app
+let customerToken
+let adminToken
+let customerId
+let product
+
+before(async () => {
+  database = await MongoMemoryReplSet.create({ replSet: { count: 1 } })
+  await mongoose.connect(database.getUri(), { dbName: 'bagora_test' })
+  await Category.init()
+  await ensureCategoriesExist()
+  await Order.init()
+  app = createApp()
+  product = await Product.create({
+    slug: 'test-crossbody',
+    name: 'Test Crossbody',
+    description: 'A thoughtfully made test bag with room for every day.',
+    price: 25,
+    category: 'Crossbody Bags',
+    images: ['https://images.unsplash.com/photo-1564422170194-896b89110ef8'],
+    colors: ['Black'],
+    stock: 10,
+    rating: 4.5,
+    featured: true,
+  })
+  await Product.create({
+    slug: 'test-tote',
+    name: 'Test Tote',
+    description: 'A practical test tote for everyday errands and weekends away.',
+    price: 75,
+    category: 'Tote Bags',
+    images: ['https://example.com/test-tote.jpg'],
+    colors: ['Oat'],
+    stock: 5,
+    rating: 4.8,
+  })
+})
+
+after(async () => {
+  await mongoose.disconnect()
+  await database?.stop()
+})
+
+test('CORS allows the checkout idempotency header only for configured origins', async () => {
+  const configuredOrigin = (process.env.CLIENT_ORIGIN || 'http://localhost:5173,http://127.0.0.1:5173')
+    .split(',').map(origin => origin.trim()).filter(Boolean)[0]
+  assert.ok(configuredOrigin)
+
+  const allowedResponse = await request(app)
+    .options('/api/orders')
+    .set('Origin', configuredOrigin)
+    .set('Access-Control-Request-Method', 'POST')
+    .set('Access-Control-Request-Headers', 'authorization,content-type,idempotency-key')
+    .expect(204)
+
+  assert.equal(allowedResponse.headers['access-control-allow-origin'], configuredOrigin)
+  const responseHeaders = allowedResponse.headers['access-control-allow-headers'].toLowerCase().split(/,\s*/)
+  assert.deepEqual(responseHeaders.sort(), ['authorization', 'content-type', 'idempotency-key'])
+
+  const disallowedOrigin = await request(app)
+    .options('/api/orders')
+    .set('Origin', 'https://untrusted.example')
+    .set('Access-Control-Request-Method', 'POST')
+    .set('Access-Control-Request-Headers', 'authorization,content-type,idempotency-key')
+
+  assert.ok([200, 204].includes(disallowedOrigin.status))
+  assert.equal(disallowedOrigin.headers['access-control-allow-origin'], undefined)
+})
+
+test('catalog reads, searches, filters, sorts, and validates identifiers', async () => {
+  const all = await request(app).get('/api/products').expect(200)
+  assert.equal(all.body.products.length, 2)
+  assert.equal(all.body.pagination.total, 2)
+  assert.equal(all.body.pagination.page, 1)
+  assert.equal(all.body.pagination.limit, 12)
+
+  const category = await request(app).get('/api/products?category=Crossbody%20Bags').expect(200)
+  assert.equal(category.body.products.length, 1)
+  const featured = await request(app).get('/api/products?featured=true').expect(200)
+  assert.equal(featured.body.products.length, 1)
+  const paginated = await request(app).get('/api/products?page=2&limit=1').expect(200)
+  assert.equal(paginated.body.products.length, 1)
+  assert.equal(paginated.body.pagination.totalPages, 2)
+  const filtered = await request(app)
+    .get('/api/products?search=Test&sort=price-asc')
+    .expect(200)
+  assert.equal(filtered.body.products[0].slug, 'test-crossbody')
+  assert.equal(filtered.body.products[1].slug, 'test-tote')
+  await request(app).get(`/api/products/${product.id}`).expect(200)
+  await request(app).get('/api/products/slug/test-crossbody').expect(200)
+  await request(app).get('/api/products/slug/missing-bag').expect(404)
+  await request(app).get('/api/products?category=invalid').expect(400)
+  await request(app).get('/api/products?page=0').expect(400)
+  await request(app).get('/api/products/not/a/product').expect(404)
+})
+
+test('registration, login, and authenticated profile never expose stored passwords', async () => {
+  const invalid = await request(app)
+    .post('/api/auth/register')
+    .send({ name: 'A', email: 'not-an-email', password: 'short' })
+    .expect(400)
+  assert.ok(invalid.body.errors.length > 0)
+
+  const registered = await request(app)
+    .post('/api/auth/register')
+    .send({ name: 'Test Customer', email: 'customer@example.com', password: 'secure-password-1', role: 'admin' })
+    .expect(201)
+  customerToken = registered.body.token
+  customerId = registered.body.user.id
+  assert.equal(registered.body.user.role, 'customer')
+  assert.equal(Object.hasOwn(registered.body.user, 'password'), false)
+
+  const storedCustomer = await User.findById(customerId).select('+password')
+  assert.notEqual(storedCustomer.password, 'secure-password-1')
+  assert.match(storedCustomer.password, /^\$2/)
+
+  const login = await request(app)
+    .post('/api/auth/login')
+    .send({ email: 'customer@example.com', password: 'secure-password-1' })
+    .expect(200)
+  assert.ok(login.body.token)
+  await request(app).post('/api/auth/login').send({ email: 'customer@example.com', password: 'wrong-password' }).expect(401)
+  await request(app).get('/api/auth/me').set('Authorization', `Bearer ${customerToken}`).expect(200)
+})
+
+test('product mutations require an administrator and validate product data', async () => {
+  await request(app).post('/api/products').send({}).expect(401)
+  await request(app).post('/api/products').set('Authorization', `Bearer ${customerToken}`).send({}).expect(403)
+
+  const admin = await User.create({ name: 'Store Admin', email: 'admin@example.com', password: 'admin-password-1', role: 'admin' })
+  const login = await request(app).post('/api/auth/login')
+    .send({ email: admin.email, password: 'admin-password-1' }).expect(200)
+  adminToken = login.body.token
+
+  const invalid = await request(app).post('/api/products')
+    .set('Authorization', `Bearer ${adminToken}`).send({ name: 'x' }).expect(400)
+  assert.ok(invalid.body.errors.length > 0)
+
+  const created = await request(app).post('/api/products')
+    .set('Authorization', `Bearer ${adminToken}`)
+    .send({
+      name: 'Admin Tote',
+      description: 'A useful test tote with a well considered everyday shape.',
+      price: 45,
+      category: 'Tote Bags',
+      images: ['https://example.com/tote.jpg'],
+      colors: ['Olive'],
+      stock: 4,
+      role: 'admin',
+    }).expect(201)
+  assert.equal(created.body.product.slug, 'admin-tote')
+  assert.equal(created.body.product.role, undefined)
+
+  await request(app).post('/api/products')
+    .set('Authorization', `Bearer ${adminToken}`)
+    .send({
+      name: 'Another Tote',
+      slug: 'admin-tote',
+      description: 'Another useful test tote with a considered everyday shape.',
+      price: 55,
+      category: 'Tote Bags',
+      images: ['https://example.com/another-tote.jpg'],
+      stock: 3,
+    }).expect(409)
+
+  await request(app).put(`/api/products/${created.body.product.slug}`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ price: 0 }).expect(400)
+  await request(app).put(`/api/products/${created.body.product.slug}`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ price: 50 }).expect(200)
+  await request(app).put(`/api/products/${created.body.product.slug}`)
+    .set('Authorization', `Bearer ${adminToken}`).send({}).expect(400)
+  await request(app).delete(`/api/products/${created.body.product.slug}`)
+    .set('Authorization', `Bearer ${adminToken}`).expect(200)
+})
+
+test('orders use database prices, retain pending payment, and restrict administrator routes', async () => {
+  const details = {
+    customerDetails: { name: 'Test Customer', email: 'customer@example.com', phone: '5551234567' },
+    shippingAddress: { address: '123 Example Street', city: 'Brooklyn' },
+  }
+  const submitOrder = (items, key, token) => {
+    let orderRequest = request(app).post('/api/orders').set('Idempotency-Key', key)
+    if (token) orderRequest = orderRequest.set('Authorization', `Bearer ${token}`)
+    return orderRequest.send({ ...details, items })
+  }
+
+  await request(app).get('/api/orders/my-orders').expect(401)
+  await request(app).post('/api/orders')
+    .send({ ...details, items: [{ productId: product.slug, quantity: 1 }] })
+    .expect(400)
+  await submitOrder([{ productId: product.slug, quantity: 1 }], 'invalid-token-check-001', 'not-a-valid-token').expect(401)
+  const expiredToken = jwt.sign({ sub: customerId }, process.env.JWT_SECRET, { algorithm: 'HS256', expiresIn: -1 })
+  await submitOrder([{ productId: product.slug, quantity: 1 }], 'expired-token-check-001', expiredToken).expect(401)
+
+  const guestResponse = await submitOrder(
+    [{ productId: product.slug, quantity: 2, price: 0.01 }],
+    'guest-order-attempt-0001',
+  ).expect(201)
+  const guestOrder = guestResponse.body.order
+  assert.equal(guestOrder.user, undefined)
+  assert.equal(guestOrder.products[0].price, 25)
+  assert.equal(guestOrder.subtotal, 50)
+  assert.equal(guestOrder.shipping, 12)
+  assert.equal(guestOrder.total, 62)
+  assert.equal(guestOrder.paymentStatus, 'pending')
+  assert.equal(await Product.findById(product.id).then(result => result.stock), 8)
+
+  const repeatedGuestOrder = await submitOrder(
+    [{ productId: product.slug, quantity: 2, price: 0.01 }],
+    'guest-order-attempt-0001',
+  ).expect(200)
+  assert.equal(repeatedGuestOrder.body.order._id, guestOrder._id)
+  assert.equal(await Product.findById(product.id).then(result => result.stock), 8)
+  await submitOrder(
+    [{ productId: product.slug, quantity: 1 }],
+    'guest-order-attempt-0001',
+  ).expect(409)
+
+  const registeredResponse = await submitOrder(
+    [{ productId: product.id, quantity: 1 }],
+    'registered-order-attempt-01',
+    customerToken,
+  ).expect(201)
+  assert.equal(registeredResponse.body.order.user, customerId)
+  assert.equal(await Product.findById(product.id).then(result => result.stock), 7)
+
+  const freeShipping = await submitOrder(
+    [{ productId: 'test-tote', quantity: 2 }],
+    'free-shipping-attempt-001',
+    customerToken,
+  ).expect(201)
+  assert.equal(freeShipping.body.order.shipping, 0)
+  assert.equal(freeShipping.body.order.total, 150)
+  assert.equal(await Product.findOne({ slug: 'test-tote' }).then(result => result.stock), 3)
+
+  const secondCustomer = await request(app).post('/api/auth/register')
+    .send({ name: 'Second Customer', email: 'second@example.com', password: 'secure-password-2' })
+    .expect(201)
+  await submitOrder(
+    [{ productId: 'test-tote', quantity: 1 }],
+    'second-customer-order-001',
+    secondCustomer.body.token,
+  ).expect(201)
+
+  const simultaneousKey = 'simultaneous-order-attempt-01'
+  const simultaneousOrders = await Promise.all([
+    submitOrder([{ productId: 'test-tote', quantity: 1 }], simultaneousKey),
+    submitOrder([{ productId: 'test-tote', quantity: 1 }], simultaneousKey),
+  ])
+  assert.ok(simultaneousOrders.every(result => [200, 201].includes(result.status)))
+  assert.equal(simultaneousOrders[0].body.order._id, simultaneousOrders[1].body.order._id)
+  assert.equal(await Product.findOne({ slug: 'test-tote' }).then(result => result.stock), 1)
+
+  const competingOrders = await Promise.all([
+    submitOrder([{ productId: 'test-tote', quantity: 1 }], 'competing-order-attempt-01'),
+    submitOrder([{ productId: 'test-tote', quantity: 1 }], 'competing-order-attempt-02'),
+  ])
+  assert.deepEqual(competingOrders.map(result => result.status).sort(), [201, 409])
+  assert.equal(await Product.findOne({ slug: 'test-tote' }).then(result => result.stock), 0)
+
+  const myOrders = await request(app).get('/api/orders/my-orders')
+    .set('Authorization', `Bearer ${customerToken}`).expect(200)
+  assert.equal(myOrders.body.orders.length, 2)
+  assert.ok(myOrders.body.orders.every(order => order.user === customerId))
+  const secondCustomerOrders = await request(app).get('/api/orders/my-orders')
+    .set('Authorization', `Bearer ${secondCustomer.body.token}`).expect(200)
+  assert.equal(secondCustomerOrders.body.orders.length, 1)
+  assert.notEqual(secondCustomerOrders.body.orders[0].user, customerId)
+
+  const stockBeforeRollback = await Product.findById(product.id).then(result => result.stock)
+  const shippingFee = process.env.SHIPPING_FEE
+  process.env.SHIPPING_FEE = 'invalid'
+  try {
+    await submitOrder(
+      [{ productId: product.slug, quantity: 1 }],
+      'failed-order-attempt-001',
+    ).expect(500)
+  } finally {
+    process.env.SHIPPING_FEE = shippingFee
+  }
+  assert.equal(await Product.findById(product.id).then(result => result.stock), stockBeforeRollback)
+
+  await submitOrder([{ productId: product.slug, quantity: 99 }], 'insufficient-stock-attempt-01')
+    .expect(409)
+  await submitOrder([
+    { productId: product.slug, quantity: 4 },
+    { productId: product.id, quantity: 4 },
+  ], 'duplicate-products-attempt-001').expect(409)
+  assert.equal(await Product.findById(product.id).then(result => result.stock), stockBeforeRollback)
+  await submitOrder([{ productId: 'missing-bag', quantity: 1 }], 'missing-product-attempt-001').expect(400)
+
+  await request(app).get('/api/orders').expect(401)
+  await request(app).get('/api/orders').set('Authorization', `Bearer ${customerToken}`).expect(403)
+  const adminOrders = await request(app).get('/api/orders')
+    .set('Authorization', `Bearer ${adminToken}`).expect(200)
+  assert.equal(adminOrders.body.orders.length, 6)
+
+  const futureDelivery = new Date()
+  futureDelivery.setUTCDate(futureDelivery.getUTCDate() + 3)
+  const deliveryDate = futureDelivery.toISOString().slice(0, 10)
+  const pastDelivery = new Date()
+  pastDelivery.setUTCDate(pastDelivery.getUTCDate() - 1)
+  await request(app).put(`/api/orders/${guestOrder._id}/confirm`).send({ deliveryDate }).expect(401)
+  await request(app).put(`/api/orders/${guestOrder._id}/confirm`)
+    .set('Authorization', `Bearer ${customerToken}`).send({ deliveryDate }).expect(403)
+  await request(app).put(`/api/orders/${guestOrder._id}/confirm`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ deliveryDate: pastDelivery.toISOString().slice(0, 10) }).expect(400)
+  await request(app).put(`/api/orders/${guestOrder._id}/status`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ status: 'shipped' }).expect(409)
+  await request(app).put(`/api/orders/${guestOrder._id}/status`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ status: 'confirmed' }).expect(400)
+  await request(app).put(`/api/orders/${guestOrder._id}/confirm`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ deliveryDate }).expect(409)
+  await Order.findByIdAndUpdate(guestOrder._id, { $set: { paymentStatus: 'paid' } })
+  const confirmedGuestOrder = await request(app).put(`/api/orders/${guestOrder._id}/confirm`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ deliveryDate }).expect(200)
+  assert.equal(confirmedGuestOrder.body.order.orderStatus, 'confirmed')
+  assert.equal(confirmedGuestOrder.body.order.deliveryDate.slice(0, 10), deliveryDate)
+  await request(app).put(`/api/orders/${guestOrder._id}/status`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ status: 'shipped' }).expect(200)
+  await request(app).put(`/api/orders/${guestOrder._id}/status`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ status: 'forged' }).expect(400)
+
+  await Order.findByIdAndUpdate(registeredResponse.body.order._id, { $set: { paymentStatus: 'paid' } })
+  await request(app).put(`/api/orders/${registeredResponse.body.order._id}/confirm`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ deliveryDate }).expect(200)
+  const customerOrdersAfterConfirmation = await request(app).get('/api/orders/my-orders')
+    .set('Authorization', `Bearer ${customerToken}`).expect(200)
+  const confirmedCustomerOrder = customerOrdersAfterConfirmation.body.orders
+    .find(order => order._id === registeredResponse.body.order._id)
+  assert.equal(confirmedCustomerOrder.orderStatus, 'confirmed')
+  assert.equal(confirmedCustomerOrder.deliveryDate.slice(0, 10), deliveryDate)
+})
+
+test('admin APIs expose real metrics and protect customer, category, and inventory data', async () => {
+  await request(app).get('/api/admin/dashboard').expect(401)
+  await request(app).get('/api/admin/customers').set('Authorization', `Bearer ${customerToken}`).expect(403)
+  await request(app).get('/api/admin/inventory').set('Authorization', `Bearer ${customerToken}`).expect(403)
+  await request(app).put(`/api/admin/inventory/${product.id}`)
+    .set('Authorization', `Bearer ${customerToken}`).send({ stock: 100 }).expect(403)
+
+  const dashboardResponse = await request(app).get('/api/admin/dashboard')
+    .set('Authorization', `Bearer ${adminToken}`).expect(200)
+  assert.equal(dashboardResponse.body.summary.totalProducts, 2)
+  assert.equal(dashboardResponse.body.summary.totalCustomers, 2)
+  assert.equal(dashboardResponse.body.summary.totalOrders, 6)
+  assert.equal(dashboardResponse.body.summary.totalRevenue, 99)
+  assert.equal(dashboardResponse.body.summary.outOfStockProducts, 1)
+  assert.equal(dashboardResponse.body.salesOverview.length, 7)
+  assert.ok(dashboardResponse.body.recentOrders.some(order => !order.user))
+
+  const customers = await request(app).get('/api/admin/customers')
+    .set('Authorization', `Bearer ${adminToken}`).expect(200)
+  assert.equal(customers.body.customers.length, 2)
+  assert.ok(customers.body.customers.every(customer => !Object.hasOwn(customer, 'password')))
+  assert.ok(customers.body.customers.every(customer => !Object.hasOwn(customer, 'token')))
+
+  const customerDetails = await request(app).get(`/api/admin/customers/${customerId}`)
+    .set('Authorization', `Bearer ${adminToken}`).expect(200)
+  assert.equal(customerDetails.body.customer.email, 'customer@example.com')
+  assert.equal(Object.hasOwn(customerDetails.body.customer, 'password'), false)
+  assert.ok(customerDetails.body.orders.length > 0)
+
+  const createdCategory = await request(app).post('/api/categories')
+    .set('Authorization', `Bearer ${adminToken}`)
+    .send({ name: 'Evening Bags', image: 'https://example.com/evening.jpg' }).expect(201)
+  const categoryId = createdCategory.body.category._id
+  await request(app).put(`/api/products/${product.slug}`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ category: 'Evening Bags' }).expect(200)
+  const categoryList = await request(app).get('/api/categories').expect(200)
+  assert.equal(categoryList.body.categories.find(category => category._id === categoryId).productCount, 1)
+  await request(app).delete(`/api/categories/${categoryId}`)
+    .set('Authorization', `Bearer ${adminToken}`).expect(409)
+
+  await request(app).put(`/api/categories/${categoryId}`)
+    .set('Authorization', `Bearer ${adminToken}`)
+    .send({ name: 'Formal Bags', image: 'https://example.com/formal.jpg' }).expect(200)
+  assert.equal(await Product.findById(product.id).then(result => result.category), 'Formal Bags')
+  await request(app).put(`/api/products/${product.slug}`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ category: 'Handbags' }).expect(200)
+  await request(app).delete(`/api/categories/${categoryId}`)
+    .set('Authorization', `Bearer ${adminToken}`).expect(200)
+  await request(app).post('/api/categories')
+    .set('Authorization', `Bearer ${customerToken}`)
+    .send({ name: 'Unauthorized', image: 'https://example.com/no.jpg' }).expect(403)
+
+  await request(app).put(`/api/admin/inventory/${product.id}`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ stock: 4 }).expect(200)
+  const inventory = await request(app).get('/api/admin/inventory?status=low')
+    .set('Authorization', `Bearer ${adminToken}`).expect(200)
+  assert.equal(inventory.body.products.length, 1)
+  assert.equal(inventory.body.products[0].stockStatus, 'low')
+  await request(app).put(`/api/admin/inventory/${product.id}`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ stock: 6 }).expect(200)
+  assert.equal(await Product.findById(product.id).then(result => result.stock), 6)
+  await request(app).put(`/api/admin/inventory/${product.id}`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ stock: -1 }).expect(400)
+
+  const filteredOrders = await request(app).get('/api/orders?orderStatus=pending&paymentStatus=pending&limit=2')
+    .set('Authorization', `Bearer ${adminToken}`).expect(200)
+  assert.equal(filteredOrders.body.orders.length, 2)
+  assert.ok(filteredOrders.body.orders.every(order => order.paymentStatus === 'pending'))
+  const settings = await request(app).get('/api/admin/settings')
+    .set('Authorization', `Bearer ${adminToken}`).expect(200)
+  assert.equal(settings.body.shipping.fee, 12)
+})
