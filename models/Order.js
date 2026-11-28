@@ -27,9 +27,12 @@ const orderSchema = new mongoose.Schema({
   total: { type: Number, required: true, min: 0 },
   currency: { type: String, enum: ['ETB'], default: 'ETB', required: true },
   deliveryDate: { type: Date },
+  archivedAt: { type: Date, select: false },
+  archivedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', select: false },
   paymentStatus: { type: String, enum: ['pending', 'paid', 'failed', 'cancelled', 'refunded'], default: 'pending' },
   orderStatus: { type: String, enum: ['pending', 'confirmed', 'processing', 'shipped', 'delivered', 'cancelled'], default: 'pending' },
   manualPayment: {
+    method: { type: String, enum: ['bank_transfer', 'mobile_money'] },
     reference: { type: String, trim: true, maxlength: 120 },
     screenshotPath: { type: String, trim: true, maxlength: 500, select: false },
     screenshotMimeType: { type: String, trim: true, maxlength: 100, select: false },

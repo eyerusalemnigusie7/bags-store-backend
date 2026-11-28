@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto'
+import path from 'node:path'
 import mongoose from 'mongoose'
 import Order from '../models/Order.js'
 import Product from '../models/Product.js'
+import StoreSettings from '../models/StoreSettings.js'
 import User from '../models/User.js'
 import { getShippingSettings } from '../config/settings.js'
 import { sendOrderAcceptedEmail } from '../services/emailService.js'
@@ -34,6 +36,7 @@ function getRequestFingerprint(request) {
     customerDetails: request.body.customerDetails,
     shippingAddress: request.body.shippingAddress,
     items: request.body.items,
+    paymentMethod: request.body.paymentMethod || 'bank_transfer',
   }
   return createHash('sha256').update(JSON.stringify(fingerprintData)).digest('hex')
 }
@@ -61,6 +64,14 @@ export async function createOrder(request, response) {
   const idempotencyKey = request.idempotencyKey
   const fingerprint = getRequestFingerprint(request)
   if (await respondWithExistingOrder(response, idempotencyKey, fingerprint)) return
+  const paymentMethod = request.body.paymentMethod || 'bank_transfer'
+  if (paymentMethod === 'mobile_money') {
+    const settings = await StoreSettings.findOne({ singleton: 'bagora' }).select('mobileMoney').lean()
+    const mobileMoney = settings?.mobileMoney
+    if (!mobileMoney?.provider || !mobileMoney.accountName || !mobileMoney.phoneNumber) {
+      return response.status(409).json({ message: 'Mobile money payment is not configured.' })
+    }
+  }
 
   const identifiers = [...new Set(request.body.items.map(item => item.productId))]
   const query = { $or: identifiers.flatMap(productId => productLookup(productId).$or) }
@@ -125,6 +136,7 @@ export async function createOrder(request, response) {
         shipping,
         total: Math.round((subtotal + shipping) * 100) / 100,
         currency: 'ETB',
+        manualPayment: { method: paymentMethod },
       }
       const [createdOrder] = await Order.create([orderData], { session })
       order = createdOrder
@@ -167,6 +179,7 @@ export async function listAllOrders(request, response) {
   const skip = (page - 1) * limit
   const filter = {}
 
+  filter.archivedAt = request.query.archived === 'true' ? { $ne: null } : null
   if (request.query.orderStatus) filter.orderStatus = request.query.orderStatus
   if (request.query.paymentStatus) filter.paymentStatus = request.query.paymentStatus
   const startDate = request.query.startDate ? new Date(request.query.startDate) : null
@@ -200,13 +213,50 @@ export async function listAllOrders(request, response) {
   }
 
   const [orders, total] = await Promise.all([
-    Order.find(filter).populate('user', 'name email').sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+    Order.find(filter).select('+archivedAt').populate('user', 'name email').sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
     Order.countDocuments(filter),
   ])
   return response.json({
     orders,
     pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
   })
+}
+
+export async function setOrderArchived(request, response) {
+  const order = await Order.findById(request.params.id).select('+archivedAt +archivedBy')
+  if (!order) return response.status(404).json({ message: 'We could not find that order.' })
+
+  if (request.body.archived) {
+    order.archivedAt = new Date()
+    order.archivedBy = request.user._id
+  } else {
+    order.archivedAt = undefined
+    order.archivedBy = undefined
+  }
+  await order.save()
+  return response.json({ order })
+}
+
+export async function archiveOrders(request, response) {
+  const { orderIds } = request.body
+  const eligibleOrders = await Order.find({
+    _id: { $in: orderIds },
+    archivedAt: null,
+  }).select('_id').lean()
+
+  if (eligibleOrders.length !== orderIds.length) {
+    return response.status(409).json({ message: 'Only active orders can be archived. Refresh the list and try again.' })
+  }
+
+  const result = await Order.updateMany(
+    { _id: { $in: orderIds }, archivedAt: null },
+    { $set: { archivedAt: new Date(), archivedBy: request.user._id } },
+  )
+  if (result.modifiedCount !== orderIds.length) {
+    return response.status(409).json({ message: 'Some orders changed before they could be archived. Refresh the list and try again.' })
+  }
+
+  return response.json({ archivedCount: result.modifiedCount })
 }
 
 export async function updateOrderStatus(request, response) {
@@ -278,7 +328,9 @@ export async function getManualPaymentProof(request, response) {
   if (!order?.manualPayment?.screenshotPath) {
     return response.status(404).json({ message: 'No payment screenshot is available.' })
   }
-  return response.sendFile(order.manualPayment.screenshotPath, { root: process.cwd() })
+  return response.sendFile(path.basename(order.manualPayment.screenshotPath), {
+    root: path.resolve(process.cwd(), 'uploads', 'payment-proofs'),
+  })
 }
 
 export async function markRefunded(request, response) {

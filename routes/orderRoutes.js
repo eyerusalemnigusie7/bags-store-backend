@@ -4,6 +4,7 @@ import path from 'node:path'
 import fs from 'node:fs'
 import crypto from 'node:crypto'
 import {
+  archiveOrders,
   approveManualPayment,
   confirmOrder,
   createOrder,
@@ -12,6 +13,7 @@ import {
   listMyOrders,
   markRefunded,
   rejectManualPayment,
+  setOrderArchived,
   submitManualPaymentProof,
   updateOrderStatus,
 } from '../controllers/orderController.js'
@@ -97,6 +99,7 @@ export function registerOrderRoutes(router) {
     },
     ...validateCustomerDetails(),
     body('items').isArray({ min: 1, max: 20 }).withMessage('Add at least one product to your order.'),
+    body('paymentMethod').optional().isIn(['bank_transfer', 'mobile_money']).withMessage('Choose a supported manual payment method.'),
     body('items.*.productId').isString().trim().matches(/^(?:[a-f\d]{24}|[a-z0-9]+(?:-[a-z0-9]+)*)$/i).withMessage('A valid product ID is required.'),
     body('items.*.quantity').isInt({ min: 1, max: 99 }).toInt().withMessage('Product quantity must be between 1 and 99.'),
     validateRequest,
@@ -109,12 +112,26 @@ export function registerOrderRoutes(router) {
     query('search').optional().isString().trim().isLength({ max: 100 }),
     query('orderStatus').optional().isIn(['pending', 'confirmed', 'processing', 'shipped', 'delivered', 'cancelled']),
     query('paymentStatus').optional().isIn(['pending', 'paid', 'failed', 'refunded']),
+    query('archived').optional().isBoolean().withMessage('Choose whether to show archived orders.'),
     query('startDate').optional().isISO8601().withMessage('Enter a valid start date.'),
     query('endDate').optional().isISO8601().withMessage('Enter a valid end date.'),
     query('page').optional().isInt({ min: 1 }).toInt(),
     query('limit').optional().isInt({ min: 1, max: 100 }).toInt(),
     validateRequest,
     asyncHandler(listAllOrders),
+  )
+  router.put('/archive',
+    requireAuth,
+    requireAdmin,
+    body('orderIds')
+      .isArray({ min: 1, max: 50 })
+      .withMessage('Select between 1 and 50 orders.')
+      .bail()
+      .custom(orderIds => new Set(orderIds).size === orderIds.length)
+      .withMessage('Each order can only be selected once.'),
+    body('orderIds.*').isMongoId().withMessage('A valid order ID is required.'),
+    validateRequest,
+    asyncHandler(archiveOrders),
   )
   router.put('/:id/confirm',
     requireAuth,
@@ -134,6 +151,14 @@ export function registerOrderRoutes(router) {
     body('status').isIn(['pending', 'processing', 'shipped', 'delivered', 'cancelled']).withMessage('Choose a supported order status.'),
     validateRequest,
     asyncHandler(updateOrderStatus),
+  )
+  router.put('/:id/archive',
+    requireAuth,
+    requireAdmin,
+    param('id').isMongoId().withMessage('A valid order ID is required.'),
+    body('archived').isBoolean().withMessage('Choose whether to archive or restore this order.'),
+    validateRequest,
+    asyncHandler(setOrderArchived),
   )
   return router
 }

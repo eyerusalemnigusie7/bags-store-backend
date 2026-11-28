@@ -1,5 +1,6 @@
 import test, { after, before } from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
 import jwt from 'jsonwebtoken'
 import mongoose from 'mongoose'
 import request from 'supertest'
@@ -20,6 +21,7 @@ let app
 let customerToken
 let adminToken
 let customerId
+let adminId
 let product
 
 before(async () => {
@@ -146,6 +148,7 @@ test('product mutations require an administrator and validate product data', asy
   await request(app).post('/api/products').set('Authorization', `Bearer ${customerToken}`).send({}).expect(403)
 
   const admin = await User.create({ name: 'Store Admin', email: 'admin@example.com', password: 'admin-password-1', role: 'admin' })
+  adminId = admin.id
   const login = await request(app).post('/api/auth/login')
     .send({ email: admin.email, password: 'admin-password-1' }).expect(200)
   adminToken = login.body.token
@@ -189,6 +192,50 @@ test('product mutations require an administrator and validate product data', asy
     .set('Authorization', `Bearer ${adminToken}`).send({}).expect(400)
   await request(app).delete(`/api/products/${created.body.product.slug}`)
     .set('Authorization', `Bearer ${adminToken}`).expect(200)
+})
+
+test('website content is public to read, admin-only to edit, and validates homepage selections', async () => {
+  const initial = await request(app).get('/api/content').expect(200)
+  assert.equal(initial.body.content.home.heroTitleMain, 'Find your')
+  assert.equal(initial.body.content.home.categoryIds, null)
+  assert.equal(initial.body.content.about.values.length, 3)
+
+  await request(app).put('/api/content').send(initial.body.content).expect(401)
+  await request(app).put('/api/content')
+    .set('Authorization', `Bearer ${customerToken}`)
+    .send(initial.body.content).expect(403)
+
+  const category = await Category.findOne({ name: 'Crossbody Bags' })
+  assert.ok(category)
+  const payload = JSON.parse(JSON.stringify(initial.body.content))
+  payload.home.heroTitleMain = 'Carry your'
+  payload.home.categoryIds = [category.id]
+  payload.home.featuredProductIds = [product.id]
+  payload.about.storyParagraphOne = 'A newly saved story paragraph for the BAGORA storefront.'
+  payload.contact.email = 'care@example.com'
+
+  const updated = await request(app).put('/api/content')
+    .set('Authorization', `Bearer ${adminToken}`)
+    .send(payload).expect(200)
+  assert.equal(updated.body.content.home.heroTitleMain, 'Carry your')
+  assert.deepEqual(updated.body.content.home.categoryIds, [category.id])
+  assert.deepEqual(updated.body.content.home.featuredProductIds, [product.id])
+  assert.equal(updated.body.content.contact.email, 'care@example.com')
+
+  const invalidUrl = JSON.parse(JSON.stringify(updated.body.content))
+  invalidUrl.home.heroImageUrl = 'javascript:alert(1)'
+  await request(app).put('/api/content')
+    .set('Authorization', `Bearer ${adminToken}`)
+    .send(invalidUrl).expect(400)
+
+  const invalidSelection = JSON.parse(JSON.stringify(updated.body.content))
+  invalidSelection.home.categoryIds = ['507f1f77bcf86cd799439011']
+  await request(app).put('/api/content')
+    .set('Authorization', `Bearer ${adminToken}`)
+    .send(invalidSelection).expect(400)
+
+  const persisted = await request(app).get('/api/content').expect(200)
+  assert.equal(persisted.body.content.home.heroTitleMain, 'Carry your')
 })
 
 test('orders use database prices, retain pending payment, and restrict administrator routes', async () => {
@@ -338,6 +385,50 @@ test('orders use database prices, retain pending payment, and restrict administr
     .set('Authorization', `Bearer ${adminToken}`).send({ status: 'shipped' }).expect(200)
   await request(app).put(`/api/orders/${guestOrder._id}/status`)
     .set('Authorization', `Bearer ${adminToken}`).send({ status: 'forged' }).expect(400)
+  const archiveUrl = `/api/orders/${guestOrder._id}/archive`
+  const archivedWhileShipped = await request(app).put(archiveUrl)
+    .set('Authorization', `Bearer ${adminToken}`).send({ archived: true }).expect(200)
+  assert.ok(archivedWhileShipped.body.order.archivedAt)
+  await request(app).put(archiveUrl).set('Authorization', `Bearer ${adminToken}`)
+    .send({ archived: false }).expect(200)
+  await request(app).put(`/api/orders/${guestOrder._id}/status`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ status: 'delivered' }).expect(200)
+  await request(app).put(archiveUrl).send({ archived: true }).expect(401)
+  await request(app).put(archiveUrl).set('Authorization', `Bearer ${customerToken}`)
+    .send({ archived: true }).expect(403)
+  const archivedOrder = await request(app).put(archiveUrl)
+    .set('Authorization', `Bearer ${adminToken}`).send({ archived: true }).expect(200)
+  assert.ok(archivedOrder.body.order.archivedAt)
+  assert.equal(archivedOrder.body.order.archivedBy, adminId)
+  const activeOrders = await request(app).get('/api/orders')
+    .set('Authorization', `Bearer ${adminToken}`).expect(200)
+  assert.equal(activeOrders.body.orders.some(order => order._id === guestOrder._id.toString()), false)
+  const archivedOrders = await request(app).get('/api/orders?archived=true')
+    .set('Authorization', `Bearer ${adminToken}`).expect(200)
+  assert.equal(archivedOrders.body.orders.some(order => order._id === guestOrder._id.toString()), true)
+  const restoredOrder = await request(app).put(archiveUrl)
+    .set('Authorization', `Bearer ${adminToken}`).send({ archived: false }).expect(200)
+  assert.equal(restoredOrder.body.order.archivedAt, undefined)
+  const restoredOrders = await request(app).get('/api/orders')
+    .set('Authorization', `Bearer ${adminToken}`).expect(200)
+  assert.equal(restoredOrders.body.orders.some(order => order._id === guestOrder._id.toString()), true)
+  await request(app).put('/api/orders/archive').send({ orderIds: [guestOrder._id.toString()] }).expect(401)
+  await request(app).put('/api/orders/archive')
+    .set('Authorization', `Bearer ${customerToken}`)
+    .send({ orderIds: [guestOrder._id.toString()] }).expect(403)
+  const registeredOrderId = registeredResponse.body.order._id
+  const bulkArchived = await request(app).put('/api/orders/archive')
+    .set('Authorization', `Bearer ${adminToken}`)
+    .send({ orderIds: [guestOrder._id.toString(), registeredOrderId] }).expect(200)
+  assert.equal(bulkArchived.body.archivedCount, 2)
+  const bulkArchivedOrders = await request(app).get('/api/orders?archived=true')
+    .set('Authorization', `Bearer ${adminToken}`).expect(200)
+  assert.equal(bulkArchivedOrders.body.orders.some(order => order._id === guestOrder._id.toString()), true)
+  assert.equal(bulkArchivedOrders.body.orders.some(order => order._id === registeredOrderId), true)
+  await request(app).put(archiveUrl).set('Authorization', `Bearer ${adminToken}`)
+    .send({ archived: false }).expect(200)
+  await request(app).put(`/api/orders/${registeredOrderId}/archive`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ archived: false }).expect(200)
 
   await Order.findByIdAndUpdate(registeredResponse.body.order._id, { $set: { paymentStatus: 'paid' } })
   await request(app).put(`/api/orders/${registeredResponse.body.order._id}/confirm`)
@@ -421,4 +512,135 @@ test('admin APIs expose real metrics and protect customer, category, and invento
   const settings = await request(app).get('/api/admin/settings')
     .set('Authorization', `Bearer ${adminToken}`).expect(200)
   assert.equal(settings.body.shipping.fee, 12)
+})
+
+test('manual payment settings preserve bank transfer and enable configured mobile money', async () => {
+  const paymentSettingsUrl = '/api/orders/payment-settings'
+  const adminSettingsUrl = '/api/admin/payment-settings'
+  const initialSettings = await request(app).get(paymentSettingsUrl).expect(200)
+  assert.equal(initialSettings.body.payment.mobileMoney.provider, '')
+
+  const mobileProduct = await Product.create({
+    slug: 'manual-payment-test-bag',
+    name: 'Manual Payment Test Bag',
+    description: 'A test product for manual payment method coverage.',
+    price: 25,
+    category: 'Crossbody Bags',
+    images: ['https://example.com/manual-payment-test.jpg'],
+    colors: ['Black'],
+    stock: 3,
+    rating: 4.5,
+  })
+  const orderDetails = {
+    customerDetails: { name: 'Test Customer', email: 'customer@example.com', phone: '5551234567' },
+    shippingAddress: { address: '123 Example Street', city: 'Brooklyn' },
+    items: [{ productId: mobileProduct.slug, quantity: 1 }],
+  }
+  const unconfiguredAttempt = await request(app).post('/api/orders')
+    .set('Idempotency-Key', 'mobile-unconfigured-attempt-01')
+    .send({ ...orderDetails, paymentMethod: 'mobile_money' }).expect(409)
+  assert.match(unconfiguredAttempt.body.message, /not configured/i)
+  assert.equal(await Product.findById(mobileProduct.id).then(result => result.stock), 3)
+
+  const payment = {
+    bankName: 'Test Bank',
+    accountName: 'Test Account',
+    accountNumber: 'TEST-ACCOUNT-0001',
+    instructions: 'Test bank transfer instructions.',
+    mobileMoney: {
+      provider: 'Test Mobile Provider',
+      accountName: 'Test Mobile Account',
+      phoneNumber: 'TEST-PHONE-0001',
+      instructions: 'Test mobile money instructions.',
+    },
+  }
+  await request(app).put(adminSettingsUrl).send(payment).expect(401)
+  await request(app).put(adminSettingsUrl)
+    .set('Authorization', `Bearer ${customerToken}`).send(payment).expect(403)
+  const saved = await request(app).put(adminSettingsUrl)
+    .set('Authorization', `Bearer ${adminToken}`).send(payment).expect(200)
+  assert.equal(saved.body.payment.bankName, payment.bankName)
+  assert.equal(saved.body.payment.mobileMoney.provider, payment.mobileMoney.provider)
+  assert.equal(saved.body.payment.mobileMoney.phoneNumber, payment.mobileMoney.phoneNumber)
+
+  const publicSettings = await request(app).get(paymentSettingsUrl).expect(200)
+  assert.equal(publicSettings.body.payment.accountNumber, payment.accountNumber)
+  assert.equal(publicSettings.body.payment.mobileMoney.instructions, payment.mobileMoney.instructions)
+
+  await request(app).put(adminSettingsUrl).set('Authorization', `Bearer ${adminToken}`)
+    .send({ ...payment, mobileMoney: { ...payment.mobileMoney, phoneNumber: '12' } }).expect(400)
+  await request(app).put(adminSettingsUrl).set('Authorization', `Bearer ${adminToken}`)
+    .send({
+      bankName: 'Updated Test Bank',
+      accountName: payment.accountName,
+      accountNumber: payment.accountNumber,
+      instructions: payment.instructions,
+    }).expect(200)
+  const preservedSettings = await request(app).get(paymentSettingsUrl).expect(200)
+  assert.equal(preservedSettings.body.payment.mobileMoney.provider, payment.mobileMoney.provider)
+
+  const bankOrder = await request(app).post('/api/orders')
+    .set('Idempotency-Key', 'manual-bank-payment-test-01')
+    .send(orderDetails).expect(201)
+  assert.equal(bankOrder.body.order.manualPayment.method, 'bank_transfer')
+  assert.equal(bankOrder.body.order.paymentStatus, 'pending')
+  assert.equal(bankOrder.body.order.orderStatus, 'pending')
+  await request(app).post('/api/orders')
+    .set('Idempotency-Key', 'manual-bank-payment-test-01')
+    .send({ ...orderDetails, paymentMethod: 'mobile_money' }).expect(409)
+
+  const mobileOnlySettings = await request(app).put(adminSettingsUrl)
+    .set('Authorization', `Bearer ${adminToken}`)
+    .send({
+      bankName: '',
+      accountName: '',
+      accountNumber: '',
+      instructions: '',
+      mobileMoney: payment.mobileMoney,
+    }).expect(200)
+  assert.equal(mobileOnlySettings.body.payment.bankName, '')
+  assert.equal(mobileOnlySettings.body.payment.mobileMoney.provider, payment.mobileMoney.provider)
+
+  const mobileOrder = await request(app).post('/api/orders')
+    .set('Idempotency-Key', 'manual-mobile-payment-test-01')
+    .send({ ...orderDetails, paymentMethod: 'mobile_money' }).expect(201)
+  assert.equal(mobileOrder.body.order.manualPayment.method, 'mobile_money')
+  assert.equal(mobileOrder.body.order.paymentStatus, 'pending')
+  assert.equal(mobileOrder.body.order.orderStatus, 'pending')
+
+  const proofImage = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    'base64',
+  )
+  const proofUrl = `/api/orders/${mobileOrder.body.order._id}/payment-proof`
+  await request(app).post(proofUrl)
+    .field('reference', 'TEST-MOBILE-PROOF')
+    .field('email', orderDetails.customerDetails.email)
+    .attach('screenshot', proofImage, { filename: 'payment-proof.png', contentType: 'image/png' })
+    .expect(200)
+  const orderWithProof = await Order.findById(mobileOrder.body.order._id)
+    .select('+manualPayment.screenshotPath')
+  try {
+    await request(app).get(proofUrl).expect(401)
+    await request(app).get(proofUrl)
+      .set('Authorization', `Bearer ${customerToken}`).expect(403)
+    const viewedProof = await request(app).get(proofUrl)
+      .set('Authorization', `Bearer ${adminToken}`).expect(200)
+    assert.match(viewedProof.headers['content-type'], /^image\/png/)
+    assert.deepEqual(viewedProof.body, proofImage)
+  } finally {
+    await fs.rm(orderWithProof.manualPayment.screenshotPath, { force: true })
+  }
+
+  await Order.findByIdAndUpdate(bankOrder.body.order._id, {
+    $set: { orderStatus: 'cancelled', paymentStatus: 'paid', refundRequired: true },
+  })
+  await request(app).put(`/api/orders/${bankOrder.body.order._id}/payment/refund`).expect(401)
+  await request(app).put(`/api/orders/${bankOrder.body.order._id}/payment/refund`)
+    .set('Authorization', `Bearer ${customerToken}`).expect(403)
+  const refunded = await request(app).put(`/api/orders/${bankOrder.body.order._id}/payment/refund`)
+    .set('Authorization', `Bearer ${adminToken}`).expect(200)
+  assert.equal(refunded.body.order.paymentStatus, 'refunded')
+  assert.equal(refunded.body.order.orderStatus, 'cancelled')
+  assert.equal(refunded.body.order.refundRequired, false)
 })

@@ -21,10 +21,15 @@ export function registerAdminRoutes(router) {
   router.get('/dashboard', asyncHandler(getDashboard))
   router.get('/settings', asyncHandler(getAdminSettings))
   router.put('/payment-settings',
-    body('bankName').isString().trim().isLength({ min: 2, max: 120 }),
-    body('accountName').isString().trim().isLength({ min: 2, max: 120 }),
-    body('accountNumber').isString().trim().isLength({ min: 2, max: 120 }),
-    body('instructions').isString().trim().isLength({ min: 1, max: 500 }),
+    body('bankName').optional({ checkFalsy: true }).isString().trim().isLength({ min: 2, max: 120 }),
+    body('accountName').optional({ checkFalsy: true }).isString().trim().isLength({ min: 2, max: 120 }),
+    body('accountNumber').optional({ checkFalsy: true }).isString().trim().isLength({ min: 2, max: 120 }),
+    body('instructions').optional({ checkFalsy: true }).isString().trim().isLength({ max: 500 }),
+    body('mobileMoney').optional().isObject(),
+    body('mobileMoney.provider').optional({ checkFalsy: true }).isString().trim().isLength({ min: 2, max: 80 }),
+    body('mobileMoney.accountName').optional({ checkFalsy: true }).isString().trim().isLength({ min: 2, max: 120 }),
+    body('mobileMoney.phoneNumber').optional({ checkFalsy: true }).isString().trim().isLength({ min: 7, max: 30 }),
+    body('mobileMoney.instructions').optional({ checkFalsy: true }).isString().trim().isLength({ max: 500 }),
     validateRequest,
     asyncHandler(updatePaymentSettings),
   )

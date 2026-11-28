@@ -7,6 +7,7 @@ import { registerCategoryRoutes } from './routes/categoryRoutes.js'
 import { registerOrderRoutes } from './routes/orderRoutes.js'
 import { registerProductRoutes } from './routes/productRoutes.js'
 import { registerAdminRoutes } from './routes/adminRoutes.js'
+import { registerContentRoutes } from './routes/contentRoutes.js'
 
 export function createApp() {
   const app = express()
@@ -28,6 +29,7 @@ export function createApp() {
   app.use('/api/categories', registerCategoryRoutes(express.Router()))
   app.use('/api/auth', registerAuthRoutes(express.Router()))
   app.use('/api/orders', registerOrderRoutes(express.Router()))
+  app.use('/api/content', registerContentRoutes(express.Router()))
   app.use('/api/admin', registerAdminRoutes(express.Router()))
   app.use((request, response) => response.status(404).json({ message: 'That API route does not exist.' }))
   app.use(errorMiddleware)

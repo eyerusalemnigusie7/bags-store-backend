@@ -7,6 +7,21 @@ import { getLowStockThreshold, getShippingSettings } from '../config/settings.js
 const DAY_MS = 24 * 60 * 60 * 1000
 const ORDER_STATUSES = ['pending', 'confirmed', 'processing', 'shipped', 'delivered', 'cancelled']
 
+function paymentDetails(settings) {
+  return {
+    bankName: settings?.bankName || '',
+    accountName: settings?.accountName || '',
+    accountNumber: settings?.accountNumber || '',
+    instructions: settings?.instructions || '',
+    mobileMoney: {
+      provider: settings?.mobileMoney?.provider || '',
+      accountName: settings?.mobileMoney?.accountName || '',
+      phoneNumber: settings?.mobileMoney?.phoneNumber || '',
+      instructions: settings?.mobileMoney?.instructions || '',
+    },
+  }
+}
+
 function dayKey(date) {
   return date.toISOString().slice(0, 10)
 }
@@ -197,46 +212,32 @@ export async function getAdminSettings(request, response) {
     shipping: getShippingSettings(),
     lowStockThreshold: getLowStockThreshold(),
     imageManagement: 'Product and category images are managed with HTTP(S) image URLs.',
-    payment: {
-      bankName: payment?.bankName || '',
-      accountName: payment?.accountName || '',
-      accountNumber: payment?.accountNumber || '',
-      instructions: payment?.instructions || '',
-    },
+    payment: paymentDetails(payment),
   })
 }
 
 export async function getPaymentSettings(request, response) {
   const settings = await StoreSettings.findOne({ singleton: 'bagora' }).lean()
-  return response.json({
-    payment: {
-      bankName: settings?.bankName || '',
-      accountName: settings?.accountName || '',
-      accountNumber: settings?.accountNumber || '',
-      instructions: settings?.instructions || '',
-    },
-  })
+  return response.json({ payment: paymentDetails(settings) })
 }
 
 export async function updatePaymentSettings(request, response) {
+  const updates = {
+    bankName: request.body.bankName,
+    accountName: request.body.accountName,
+    accountNumber: request.body.accountNumber,
+    instructions: request.body.instructions,
+  }
+  if (request.body.mobileMoney) {
+    updates['mobileMoney.provider'] = request.body.mobileMoney.provider || ''
+    updates['mobileMoney.accountName'] = request.body.mobileMoney.accountName || ''
+    updates['mobileMoney.phoneNumber'] = request.body.mobileMoney.phoneNumber || ''
+    updates['mobileMoney.instructions'] = request.body.mobileMoney.instructions || ''
+  }
   const settings = await StoreSettings.findOneAndUpdate(
     { singleton: 'bagora' },
-    {
-      $set: {
-        bankName: request.body.bankName,
-        accountName: request.body.accountName,
-        accountNumber: request.body.accountNumber,
-        instructions: request.body.instructions,
-      },
-    },
+    { $set: updates },
     { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true },
   )
-  return response.json({
-    payment: {
-      bankName: settings.bankName,
-      accountName: settings.accountName,
-      accountNumber: settings.accountNumber,
-      instructions: settings.instructions,
-    },
-  })
+  return response.json({ payment: paymentDetails(settings) })
 }
