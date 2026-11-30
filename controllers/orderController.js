@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import path from 'node:path'
+import { unlink } from 'node:fs/promises'
 import mongoose from 'mongoose'
 import Order from '../models/Order.js'
 import Product from '../models/Product.js'
@@ -12,9 +13,33 @@ const ORDER_STATUS_TRANSITIONS = {
   pending: ['confirmed', 'cancelled'],
   confirmed: ['processing', 'shipped', 'cancelled'],
   processing: ['shipped', 'cancelled'],
-  shipped: ['delivered', 'cancelled'],
+  shipped: ['delivered', 'delivery_refused', 'cancelled'],
   delivered: [],
+  delivery_refused: [],
   cancelled: [],
+}
+const SPLIT_PAYMENT_OPTION = 'half_advance_on_delivery'
+
+function toCents(amount) {
+  return Math.round(Number(amount) * 100)
+}
+
+function expectedAdvanceAmount(order) {
+  return order.advanceAmount ?? order.total
+}
+
+async function removePaymentProof(filePath) {
+  if (!filePath) return
+  const proofDirectory = path.resolve(process.cwd(), 'uploads', 'payment-proofs')
+  const resolvedPath = path.resolve(filePath)
+  if (path.dirname(resolvedPath) !== proofDirectory) {
+    throw new Error('The payment proof path is outside the configured proof directory.')
+  }
+  try {
+    await unlink(resolvedPath)
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
 }
 
 class OrderCreationError extends Error {
@@ -37,6 +62,7 @@ function getRequestFingerprint(request) {
     shippingAddress: request.body.shippingAddress,
     items: request.body.items,
     paymentMethod: request.body.paymentMethod || 'bank_transfer',
+    paymentOption: request.body.paymentOption || 'full_payment',
   }
   return createHash('sha256').update(JSON.stringify(fingerprintData)).digest('hex')
 }
@@ -125,6 +151,11 @@ export async function createOrder(request, response) {
       const subtotal = Math.round(lines.reduce((sum, line) => sum + line.price * line.quantity, 0) * 100) / 100
       const { fee, freeThreshold } = getShippingSettings()
       const shipping = subtotal >= freeThreshold ? 0 : fee
+      const total = Math.round((subtotal + shipping) * 100) / 100
+      const totalCents = toCents(total)
+      const advanceCents = request.body.paymentOption === SPLIT_PAYMENT_OPTION
+        ? Math.round(totalCents / 2)
+        : totalCents
       const orderData = {
         ...(request.user ? { user: request.user._id } : {}),
         idempotencyKey,
@@ -134,8 +165,11 @@ export async function createOrder(request, response) {
         products: lines,
         subtotal,
         shipping,
-        total: Math.round((subtotal + shipping) * 100) / 100,
+        total,
         currency: 'ETB',
+        paymentOption: request.body.paymentOption || 'full_payment',
+        advanceAmount: advanceCents / 100,
+        balanceDue: (totalCents - advanceCents) / 100,
         manualPayment: { method: paymentMethod },
       }
       const [createdOrder] = await Order.create([orderData], { session })
@@ -213,7 +247,11 @@ export async function listAllOrders(request, response) {
   }
 
   const [orders, total] = await Promise.all([
-    Order.find(filter).select('+archivedAt').populate('user', 'name email').sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+    Order.find(filter).select('+archivedAt')
+      .populate('user', 'name email')
+      .populate('deliveryPayment.collectedBy', 'name')
+      .populate('deliveryRefusal.recordedBy', 'name')
+      .sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
     Order.countDocuments(filter),
   ])
   return response.json({
@@ -275,39 +313,137 @@ export async function updateOrderStatus(request, response) {
 }
 
 export async function submitManualPaymentProof(request, response) {
-  const order = await Order.findById(request.params.id)
-  if (!order) return response.status(404).json({ message: 'We could not find that order.' })
+  const order = await Order.findById(request.params.id).select('+manualPayment.screenshotPath')
+  if (!order) {
+    await removePaymentProof(request.file?.path)
+    return response.status(404).json({ message: 'We could not find that order.' })
+  }
   if (order.user && (!request.user || order.user.toString() !== request.user._id.toString())) {
+    await removePaymentProof(request.file?.path)
     return response.status(403).json({ message: 'You cannot modify this order.' })
   }
   if (!order.user && request.body.email?.toLowerCase() !== order.customerDetails.email) {
+    await removePaymentProof(request.file?.path)
     return response.status(403).json({ message: 'Enter the email address used at checkout.' })
   }
   if (!request.file) return response.status(400).json({ message: 'Upload the payment screenshot.' })
-  if (order.paymentStatus === 'paid') {
-    return response.status(409).json({ message: 'This payment has already been verified.' })
+  if (toCents(request.body.amount) !== toCents(expectedAdvanceAmount(order))) {
+    await removePaymentProof(request.file.path)
+    return response.status(409).json({ message: `The payment amount must be ETB ${expectedAdvanceAmount(order).toFixed(2)}.` })
   }
-  order.paymentStatus = 'pending'
-  order.manualPayment.reference = request.body.reference
-  order.manualPayment.screenshotPath = request.file.path
-  order.manualPayment.screenshotMimeType = request.file.mimetype
-  order.manualPayment.submittedAt = new Date()
-  await order.save()
-  return response.status(200).json({ order: order.toObject(), message: 'Payment screenshot submitted for admin review.' })
+  if (order.orderStatus !== 'pending' || !['pending', 'failed'].includes(order.paymentStatus)) {
+    await removePaymentProof(request.file.path)
+    return response.status(409).json({ message: 'Payment proof cannot be submitted for this order.' })
+  }
+  if (order.paymentStatus === 'pending' && order.manualPayment?.submittedAt) {
+    await removePaymentProof(request.file.path)
+    return response.status(409).json({ message: 'Payment proof has already been submitted and is awaiting review.' })
+  }
+
+  const previousProofPath = order.manualPayment?.screenshotPath
+  const filter = { _id: order._id, orderStatus: 'pending', paymentStatus: order.paymentStatus }
+  if (order.paymentStatus === 'pending') filter['manualPayment.submittedAt'] = { $exists: false }
+  const updatedOrder = await Order.findOneAndUpdate(filter, {
+    $set: {
+      paymentStatus: 'pending',
+      'manualPayment.reference': request.body.reference,
+      'manualPayment.amountSubmitted': expectedAdvanceAmount(order),
+      'manualPayment.screenshotPath': request.file.path,
+      'manualPayment.screenshotMimeType': request.file.mimetype,
+      'manualPayment.submittedAt': new Date(),
+    },
+    $unset: {
+      'manualPayment.amountReceived': 1,
+      'manualPayment.reviewedAt': 1,
+      'manualPayment.reviewedBy': 1,
+    },
+  }, { new: true, runValidators: true })
+
+  if (!updatedOrder) {
+    await removePaymentProof(request.file.path)
+    return response.status(409).json({ message: 'Payment proof was already submitted or the order changed. Refresh and try again.' })
+  }
+  if (previousProofPath && previousProofPath !== request.file.path) {
+    await removePaymentProof(previousProofPath)
+  }
+  return response.status(200).json({ order: updatedOrder.toObject(), message: 'Payment screenshot submitted for admin review.' })
 }
 
 export async function approveManualPayment(request, response) {
   const order = await Order.findById(request.params.id).select('+manualPayment.screenshotPath')
   if (!order) return response.status(404).json({ message: 'We could not find that order.' })
-  if (!order.manualPayment?.reference || !order.manualPayment?.screenshotPath) {
+  if (!order.manualPayment?.reference || !order.manualPayment?.screenshotPath || order.paymentStatus !== 'pending') {
     return response.status(409).json({ message: 'The customer must submit payment proof first.' })
   }
-  if (order.paymentStatus === 'paid') return response.json({ order })
-  order.paymentStatus = 'paid'
+  order.manualPayment.amountReceived = expectedAdvanceAmount(order)
+  order.paymentStatus = order.paymentOption === SPLIT_PAYMENT_OPTION ? 'partially_paid' : 'paid'
   order.manualPayment.reviewedAt = new Date()
   order.manualPayment.reviewedBy = request.user._id
   await order.save()
   return response.json({ order })
+}
+
+export async function collectDeliveryPayment(request, response) {
+  const order = await Order.findById(request.params.id)
+  if (!order) return response.status(404).json({ message: 'We could not find that order.' })
+  if (
+    order.paymentOption !== SPLIT_PAYMENT_OPTION
+    || order.paymentStatus !== 'partially_paid'
+    || order.orderStatus !== 'delivered'
+  ) {
+    return response.status(409).json({ message: 'Only delivered, partially paid orders can have a delivery payment recorded.' })
+  }
+  if (toCents(request.body.amount) !== toCents(order.balanceDue)) {
+    return response.status(409).json({ message: `The amount collected must be ETB ${order.balanceDue.toFixed(2)}.` })
+  }
+
+  const collectedAt = new Date()
+  const updatedOrder = await Order.findOneAndUpdate({
+    _id: order._id,
+    paymentOption: SPLIT_PAYMENT_OPTION,
+    paymentStatus: 'partially_paid',
+    orderStatus: 'delivered',
+    'deliveryPayment.collectedAt': { $exists: false },
+  }, {
+    $set: {
+      paymentStatus: 'paid',
+      'deliveryPayment.amount': order.balanceDue,
+      'deliveryPayment.collectedAt': collectedAt,
+      'deliveryPayment.collectedBy': request.user._id,
+    },
+  }, { new: true, runValidators: true })
+  if (!updatedOrder) {
+    return response.status(409).json({ message: 'The delivery payment was already recorded or the order changed. Refresh and try again.' })
+  }
+  return response.json({ order: updatedOrder })
+}
+
+export async function recordDeliveryRefusal(request, response) {
+  const order = await Order.findById(request.params.id)
+  if (!order) return response.status(404).json({ message: 'We could not find that order.' })
+  if (
+    order.paymentOption !== SPLIT_PAYMENT_OPTION
+    || order.paymentStatus !== 'partially_paid'
+    || order.orderStatus !== 'shipped'
+  ) {
+    return response.status(409).json({ message: 'Only shipped, partially paid orders can be recorded as delivery refused.' })
+  }
+  const updatedOrder = await Order.findOneAndUpdate({
+    _id: order._id,
+    paymentOption: SPLIT_PAYMENT_OPTION,
+    paymentStatus: 'partially_paid',
+    orderStatus: 'shipped',
+  }, {
+    $set: {
+      orderStatus: 'delivery_refused',
+      'deliveryRefusal.recordedAt': new Date(),
+      'deliveryRefusal.recordedBy': request.user._id,
+    },
+  }, { new: true, runValidators: true })
+  if (!updatedOrder) {
+    return response.status(409).json({ message: 'The delivery refusal was already recorded or the order changed. Refresh and try again.' })
+  }
+  return response.json({ order: updatedOrder })
 }
 
 export async function rejectManualPayment(request, response) {
@@ -356,8 +492,10 @@ export async function confirmOrder(request, response) {
 
   const order = await Order.findById(request.params.id)
   if (!order) return response.status(404).json({ message: 'We could not find that order.' })
-  if (order.paymentStatus !== 'paid') {
-    return response.status(409).json({ message: 'Only an approved and paid order can be confirmed.' })
+  const approvedPayment = order.paymentStatus === 'paid'
+    || (order.paymentOption === SPLIT_PAYMENT_OPTION && order.paymentStatus === 'partially_paid')
+  if (!approvedPayment) {
+    return response.status(409).json({ message: 'Only an approved payment can be confirmed.' })
   }
   if (!['pending', 'confirmed', 'processing', 'shipped'].includes(order.orderStatus)) {
     return response.status(409).json({ message: `A ${order.orderStatus} order cannot be confirmed or rescheduled.` })

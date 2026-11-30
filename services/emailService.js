@@ -22,6 +22,9 @@ export async function sendOrderAcceptedEmail(order) {
     timeZone: 'UTC',
   })
   const products = order.products.map(item => `${item.name} × ${item.quantity}`).join('\n')
+  const isSplitPayment = order.paymentOption === 'half_advance_on_delivery'
+  const advanceAmount = Number(order.advanceAmount ?? order.total)
+  const balanceDue = Number(order.balanceDue || 0)
   await transport.sendMail({
     from,
     to: order.customerDetails.email,
@@ -39,7 +42,14 @@ export async function sendOrderAcceptedEmail(order) {
       products,
       '',
       `Total amount: ETB ${Number(order.total).toFixed(2)}`,
-      'Payment confirmation: Your payment has been reviewed and approved.',
+      `Payment option: ${isSplitPayment ? '50% Advance + 50% on Delivery' : 'Full Payment'}`,
+      isSplitPayment
+        ? `50% advance payment: ETB ${advanceAmount.toFixed(2)} (reviewed and approved).`
+        : `Pay 100% of your order total in advance. Amount received: ETB ${advanceAmount.toFixed(2)} (reviewed and approved).`,
+      ...(isSplitPayment ? [
+        `Remaining 50% payable upon delivery: ETB ${balanceDue.toFixed(2)}.`,
+        'Pay 50% in advance and the remaining 50% when your order arrives.',
+      ] : []),
       `Delivery address: ${order.shippingAddress.address}, ${order.shippingAddress.city}`,
       `Expected delivery date: ${deliveryDate}`,
       '',

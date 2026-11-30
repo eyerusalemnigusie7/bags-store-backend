@@ -615,6 +615,7 @@ test('manual payment settings preserve bank transfer and enable configured mobil
   const proofUrl = `/api/orders/${mobileOrder.body.order._id}/payment-proof`
   await request(app).post(proofUrl)
     .field('reference', 'TEST-MOBILE-PROOF')
+    .field('amount', mobileOrder.body.order.total)
     .field('email', orderDetails.customerDetails.email)
     .attach('screenshot', proofImage, { filename: 'payment-proof.png', contentType: 'image/png' })
     .expect(200)
@@ -643,4 +644,219 @@ test('manual payment settings preserve bank transfer and enable configured mobil
   assert.equal(refunded.body.order.paymentStatus, 'refunded')
   assert.equal(refunded.body.order.orderStatus, 'cancelled')
   assert.equal(refunded.body.order.refundRequired, false)
+})
+
+test('full and split payment arrangements validate amounts and collect delivery balances once', async () => {
+  const splitProduct = await Product.create({
+    slug: 'split-payment-test',
+    name: 'Split Payment Test Bag',
+    description: 'A test product for payment arrangement coverage.',
+    price: 10.01,
+    category: 'Tote Bags',
+    images: ['https://example.com/split-payment-test.jpg'],
+    colors: ['Oat'],
+    stock: 5,
+    rating: 4.5,
+  })
+  const details = {
+    customerDetails: { name: 'Payment Customer', email: 'payment@example.com', phone: '5551234567' },
+    shippingAddress: { address: '123 Payment Street', city: 'Addis Ababa' },
+    items: [{ productId: splitProduct.slug, quantity: 1 }],
+  }
+  const createOrder = (key, paymentOption, token) => {
+    let orderRequest = request(app).post('/api/orders')
+      .set('Idempotency-Key', key)
+    if (token) orderRequest = orderRequest.set('Authorization', `Bearer ${token}`)
+    return orderRequest.send({ ...details, paymentOption })
+  }
+  const proofImage = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    'base64',
+  )
+  const futureDelivery = new Date()
+  futureDelivery.setUTCDate(futureDelivery.getUTCDate() + 3)
+  const deliveryDate = futureDelivery.toISOString().slice(0, 10)
+
+  const fullOrder = (await createOrder('full-payment-arrangement-01', 'full_payment').expect(201)).body.order
+  assert.equal(fullOrder.paymentOption, 'full_payment')
+  assert.equal(fullOrder.total, 22.01)
+  assert.equal(fullOrder.advanceAmount, 22.01)
+  assert.equal(fullOrder.balanceDue, 0)
+  await createOrder('full-payment-arrangement-01', 'half_advance_on_delivery').expect(409)
+  const fullProofUrl = `/api/orders/${fullOrder._id}/payment-proof`
+  await request(app).post(fullProofUrl)
+    .field('reference', 'TEST-FULL-PROOF')
+    .field('amount', '22.00')
+    .field('email', details.customerDetails.email)
+    .attach('screenshot', proofImage, { filename: 'full-payment-proof.png', contentType: 'image/png' })
+    .expect(409)
+  await request(app).post(fullProofUrl)
+    .field('reference', 'TEST-FULL-PROOF')
+    .field('amount', '22.02')
+    .field('email', details.customerDetails.email)
+    .attach('screenshot', proofImage, { filename: 'full-excess-payment-proof.png', contentType: 'image/png' })
+    .expect(409)
+  await request(app).post(fullProofUrl)
+    .field('reference', 'TEST-FULL-PROOF')
+    .field('amount', '22.011')
+    .field('email', details.customerDetails.email)
+    .attach('screenshot', proofImage, { filename: 'full-invalid-payment-proof.png', contentType: 'image/png' })
+    .expect(400)
+  await request(app).post(fullProofUrl)
+    .field('reference', 'TEST-FULL-PROOF')
+    .field('amount', '22.01')
+    .field('email', details.customerDetails.email)
+    .attach('screenshot', proofImage, { filename: 'full-payment-proof.png', contentType: 'image/png' })
+    .expect(200)
+  await request(app).put(`/api/orders/${fullOrder._id}/payment/reject`)
+    .set('Authorization', `Bearer ${adminToken}`).expect(200)
+  await request(app).post(fullProofUrl)
+    .field('reference', 'TEST-FULL-PROOF-RETRY')
+    .field('amount', '22.01')
+    .field('email', details.customerDetails.email)
+    .attach('screenshot', proofImage, { filename: 'full-payment-retry-proof.png', contentType: 'image/png' })
+    .expect(200)
+  await request(app).post(fullProofUrl)
+    .field('reference', 'DUPLICATE-FULL-PROOF')
+    .field('amount', '22.01')
+    .field('email', details.customerDetails.email)
+    .attach('screenshot', proofImage, { filename: 'duplicate-full-payment-proof.png', contentType: 'image/png' })
+    .expect(409)
+  await request(app).put(`/api/orders/${fullOrder._id}/payment/approve`).expect(401)
+  await request(app).put(`/api/orders/${fullOrder._id}/payment/approve`)
+    .set('Authorization', `Bearer ${customerToken}`).expect(403)
+  const approvedFullPayment = await request(app).put(`/api/orders/${fullOrder._id}/payment/approve`)
+    .set('Authorization', `Bearer ${adminToken}`).expect(200)
+  assert.equal(approvedFullPayment.body.order.paymentStatus, 'paid')
+  assert.equal(approvedFullPayment.body.order.manualPayment.amountReceived, 22.01)
+  await request(app).put(`/api/orders/${fullOrder._id}/confirm`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ deliveryDate }).expect(200)
+
+  const splitOrder = (await createOrder(
+    'split-payment-arrangement-01',
+    'half_advance_on_delivery',
+    customerToken,
+  ).expect(201)).body.order
+  assert.equal(splitOrder.user, customerId)
+  assert.equal(splitOrder.paymentOption, 'half_advance_on_delivery')
+  assert.equal(splitOrder.total, 22.01)
+  assert.equal(splitOrder.advanceAmount, 11.01)
+  assert.equal(splitOrder.balanceDue, 11)
+  assert.equal(Math.round((splitOrder.advanceAmount + splitOrder.balanceDue) * 100), 2201)
+  await request(app).put(`/api/orders/${splitOrder._id}/confirm`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ deliveryDate }).expect(409)
+  const splitProofUrl = `/api/orders/${splitOrder._id}/payment-proof`
+  await request(app).post(splitProofUrl)
+    .set('Authorization', `Bearer ${customerToken}`)
+    .field('reference', 'TEST-SPLIT-PROOF')
+    .field('amount', '11.00')
+    .attach('screenshot', proofImage, { filename: 'split-wrong-amount.png', contentType: 'image/png' })
+    .expect(409)
+  await request(app).post(splitProofUrl)
+    .set('Authorization', `Bearer ${customerToken}`)
+    .field('reference', 'TEST-SPLIT-PROOF')
+    .field('amount', '11.01')
+    .attach('screenshot', proofImage, { filename: 'split-payment-proof.png', contentType: 'image/png' })
+    .expect(200)
+  const stillPendingSplit = await Order.findById(splitOrder._id)
+  assert.equal(stillPendingSplit.paymentStatus, 'pending')
+  assert.equal(stillPendingSplit.orderStatus, 'pending')
+  const approvedSplitPayment = await request(app).put(`/api/orders/${splitOrder._id}/payment/approve`)
+    .set('Authorization', `Bearer ${adminToken}`).expect(200)
+  assert.equal(approvedSplitPayment.body.order.paymentStatus, 'partially_paid')
+  assert.equal(approvedSplitPayment.body.order.orderStatus, 'pending')
+  assert.equal(approvedSplitPayment.body.order.manualPayment.amountReceived, 11.01)
+  assert.equal(approvedSplitPayment.body.order.balanceDue, 11)
+  const partialPaymentHistory = await request(app).get('/api/orders?paymentStatus=partially_paid&search=payment@example.com')
+    .set('Authorization', `Bearer ${adminToken}`).expect(200)
+  assert.ok(partialPaymentHistory.body.orders.some(order => order._id === splitOrder._id))
+  await request(app).put(`/api/orders/${splitOrder._id}/confirm`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ deliveryDate }).expect(200)
+  await request(app).put(`/api/orders/${splitOrder._id}/payment/delivery-collection`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ amount: 11 }).expect(409)
+  await request(app).put(`/api/orders/${splitOrder._id}/status`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ status: 'shipped' }).expect(200)
+  await request(app).put(`/api/orders/${splitOrder._id}/status`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ status: 'delivered' }).expect(200)
+  const collectionUrl = `/api/orders/${splitOrder._id}/payment/delivery-collection`
+  await request(app).put(collectionUrl).send({ amount: 11 }).expect(401)
+  await request(app).put(collectionUrl)
+    .set('Authorization', `Bearer ${customerToken}`).send({ amount: 11 }).expect(403)
+  await request(app).put(collectionUrl)
+    .set('Authorization', `Bearer ${adminToken}`).send({ amount: 10.99 }).expect(409)
+  await request(app).put(collectionUrl)
+    .set('Authorization', `Bearer ${adminToken}`).send({ amount: 11.01 }).expect(409)
+  const simultaneousCollections = await Promise.all([
+    request(app).put(collectionUrl).set('Authorization', `Bearer ${adminToken}`).send({ amount: 11 }),
+    request(app).put(collectionUrl).set('Authorization', `Bearer ${adminToken}`).send({ amount: 11 }),
+  ])
+  assert.deepEqual(simultaneousCollections.map(response => response.status).sort(), [200, 409])
+  const collected = simultaneousCollections.find(response => response.status === 200)
+  assert.equal(collected.body.order.paymentStatus, 'paid')
+  assert.equal(collected.body.order.deliveryPayment.amount, 11)
+  assert.ok(collected.body.order.deliveryPayment.collectedAt)
+  assert.equal(collected.body.order.deliveryPayment.collectedBy, adminId)
+  const recordedCollection = await request(app).get('/api/orders?search=payment@example.com')
+    .set('Authorization', `Bearer ${adminToken}`).expect(200)
+  const listedCollection = recordedCollection.body.orders.find(order => order._id === splitOrder._id)
+  assert.equal(listedCollection.deliveryPayment.collectedBy.name, 'Store Admin')
+  await request(app).put(collectionUrl)
+    .set('Authorization', `Bearer ${adminToken}`).send({ amount: 11 }).expect(409)
+
+  const refusedOrder = (await createOrder(
+    'split-payment-refusal-01',
+    'half_advance_on_delivery',
+  ).expect(201)).body.order
+  const refusedProofUrl = `/api/orders/${refusedOrder._id}/payment-proof`
+  await request(app).post(refusedProofUrl)
+    .field('reference', 'TEST-REFUSED-PROOF')
+    .field('amount', '11.01')
+    .field('email', details.customerDetails.email)
+    .attach('screenshot', proofImage, { filename: 'refused-payment-proof.png', contentType: 'image/png' })
+    .expect(200)
+  await request(app).put(`/api/orders/${refusedOrder._id}/payment/approve`)
+    .set('Authorization', `Bearer ${adminToken}`).expect(200)
+  await request(app).put(`/api/orders/${refusedOrder._id}/confirm`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ deliveryDate }).expect(200)
+  await request(app).put(`/api/orders/${refusedOrder._id}/status`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ status: 'shipped' }).expect(200)
+  const refusalUrl = `/api/orders/${refusedOrder._id}/delivery-refusal`
+  await request(app).put(refusalUrl).expect(401)
+  await request(app).put(refusalUrl).set('Authorization', `Bearer ${customerToken}`).expect(403)
+  const stockBeforeRefusal = await Product.findById(splitProduct._id).then(result => result.stock)
+  const refused = await request(app).put(refusalUrl)
+    .set('Authorization', `Bearer ${adminToken}`).expect(200)
+  assert.equal(refused.body.order.orderStatus, 'delivery_refused')
+  assert.equal(refused.body.order.paymentStatus, 'partially_paid')
+  assert.equal(refused.body.order.refundRequired, false)
+  assert.ok(refused.body.order.deliveryRefusal.recordedAt)
+  assert.equal(refused.body.order.deliveryRefusal.recordedBy, adminId)
+  assert.equal(await Product.findById(splitProduct._id).then(result => result.stock), stockBeforeRefusal)
+
+  const cancelledOrder = (await createOrder(
+    'split-payment-cancellation-01',
+    'half_advance_on_delivery',
+  ).expect(201)).body.order
+  const cancelledProofUrl = `/api/orders/${cancelledOrder._id}/payment-proof`
+  await request(app).post(cancelledProofUrl)
+    .field('reference', 'TEST-CANCELLED-PROOF')
+    .field('amount', '11.01')
+    .field('email', details.customerDetails.email)
+    .attach('screenshot', proofImage, { filename: 'cancelled-payment-proof.png', contentType: 'image/png' })
+    .expect(200)
+  await request(app).put(`/api/orders/${cancelledOrder._id}/payment/approve`)
+    .set('Authorization', `Bearer ${adminToken}`).expect(200)
+  await request(app).put(`/api/orders/${cancelledOrder._id}/confirm`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ deliveryDate }).expect(200)
+  const stockBeforeCancellation = await Product.findById(splitProduct._id).then(result => result.stock)
+  const cancelled = await request(app).put(`/api/orders/${cancelledOrder._id}/status`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ status: 'cancelled' }).expect(200)
+  assert.equal(cancelled.body.order.paymentStatus, 'partially_paid')
+  assert.equal(cancelled.body.order.refundRequired, false)
+  assert.equal(await Product.findById(splitProduct._id).then(result => result.stock), stockBeforeCancellation)
+
+  for (const orderId of [fullOrder._id, splitOrder._id, refusedOrder._id, cancelledOrder._id]) {
+    const savedOrder = await Order.findById(orderId).select('+manualPayment.screenshotPath')
+    await fs.rm(savedOrder.manualPayment.screenshotPath, { force: true })
+  }
 })

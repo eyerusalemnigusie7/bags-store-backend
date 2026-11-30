@@ -3,15 +3,18 @@ import multer from 'multer'
 import path from 'node:path'
 import fs from 'node:fs'
 import crypto from 'node:crypto'
+import { validationResult } from 'express-validator'
 import {
   archiveOrders,
   approveManualPayment,
+  collectDeliveryPayment,
   confirmOrder,
   createOrder,
   getManualPaymentProof,
   listAllOrders,
   listMyOrders,
   markRefunded,
+  recordDeliveryRefusal,
   rejectManualPayment,
   setOrderArchived,
   submitManualPaymentProof,
@@ -48,6 +51,21 @@ const proofUpload = multer({
   },
 })
 
+function validatePaymentProofRequest(request, response, next) {
+  const result = validationResult(request)
+  if (result.isEmpty()) return next()
+
+  const payload = {
+    message: 'Please correct the highlighted information.',
+    errors: result.array().map(({ path, msg }) => ({ field: path, message: msg })),
+  }
+  if (!request.file) return response.status(400).json(payload)
+  return fs.unlink(request.file.path, error => {
+    if (error && error.code !== 'ENOENT') return next(error)
+    return response.status(400).json(payload)
+  })
+}
+
 export function registerOrderRoutes(router) {
   router.get('/payment-settings', asyncHandler(getPaymentSettings))
   router.post('/:id/payment-proof',
@@ -55,8 +73,12 @@ export function registerOrderRoutes(router) {
     param('id').isMongoId().withMessage('A valid order ID is required.'),
     proofUpload.single('screenshot'),
     body('reference').isString().trim().isLength({ min: 4, max: 120 }).withMessage('Enter the transfer reference number.'),
+    body('amount')
+      .isFloat({ min: 0.01 })
+      .custom(value => /^\d+(?:\.\d{1,2})?$/.test(String(value)))
+      .withMessage('Enter the amount transferred using no more than two decimal places.'),
     body('email').optional().isEmail().normalizeEmail({ gmail_remove_dots: false }),
-    validateRequest,
+    validatePaymentProofRequest,
     asyncHandler(submitManualPaymentProof),
   )
   router.put('/:id/payment/approve',
@@ -80,6 +102,24 @@ export function registerOrderRoutes(router) {
     validateRequest,
     asyncHandler(markRefunded),
   )
+  router.put('/:id/payment/delivery-collection',
+    requireAuth,
+    requireAdmin,
+    param('id').isMongoId().withMessage('A valid order ID is required.'),
+    body('amount')
+      .isFloat({ min: 0.01 })
+      .custom(value => /^\d+(?:\.\d{1,2})?$/.test(String(value)))
+      .withMessage('Enter the amount collected using no more than two decimal places.'),
+    validateRequest,
+    asyncHandler(collectDeliveryPayment),
+  )
+  router.put('/:id/delivery-refusal',
+    requireAuth,
+    requireAdmin,
+    param('id').isMongoId().withMessage('A valid order ID is required.'),
+    validateRequest,
+    asyncHandler(recordDeliveryRefusal),
+  )
   router.get('/:id/payment-proof',
     requireAuth,
     requireAdmin,
@@ -100,6 +140,7 @@ export function registerOrderRoutes(router) {
     ...validateCustomerDetails(),
     body('items').isArray({ min: 1, max: 20 }).withMessage('Add at least one product to your order.'),
     body('paymentMethod').optional().isIn(['bank_transfer', 'mobile_money']).withMessage('Choose a supported manual payment method.'),
+    body('paymentOption').optional().isIn(['full_payment', 'half_advance_on_delivery']).withMessage('Choose a supported payment option.'),
     body('items.*.productId').isString().trim().matches(/^(?:[a-f\d]{24}|[a-z0-9]+(?:-[a-z0-9]+)*)$/i).withMessage('A valid product ID is required.'),
     body('items.*.quantity').isInt({ min: 1, max: 99 }).toInt().withMessage('Product quantity must be between 1 and 99.'),
     validateRequest,
@@ -110,8 +151,8 @@ export function registerOrderRoutes(router) {
     requireAuth,
     requireAdmin,
     query('search').optional().isString().trim().isLength({ max: 100 }),
-    query('orderStatus').optional().isIn(['pending', 'confirmed', 'processing', 'shipped', 'delivered', 'cancelled']),
-    query('paymentStatus').optional().isIn(['pending', 'paid', 'failed', 'refunded']),
+    query('orderStatus').optional().isIn(['pending', 'confirmed', 'processing', 'shipped', 'delivered', 'delivery_refused', 'cancelled']),
+    query('paymentStatus').optional().isIn(['pending', 'partially_paid', 'paid', 'failed', 'refunded']),
     query('archived').optional().isBoolean().withMessage('Choose whether to show archived orders.'),
     query('startDate').optional().isISO8601().withMessage('Enter a valid start date.'),
     query('endDate').optional().isISO8601().withMessage('Enter a valid end date.'),

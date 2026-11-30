@@ -5,7 +5,7 @@ import User from '../models/User.js'
 import { getLowStockThreshold, getShippingSettings } from '../config/settings.js'
 
 const DAY_MS = 24 * 60 * 60 * 1000
-const ORDER_STATUSES = ['pending', 'confirmed', 'processing', 'shipped', 'delivered', 'cancelled']
+const ORDER_STATUSES = ['pending', 'confirmed', 'processing', 'shipped', 'delivered', 'delivery_refused', 'cancelled']
 
 function paymentDetails(settings) {
   return {
