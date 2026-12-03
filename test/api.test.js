@@ -23,6 +23,27 @@ let adminToken
 let customerId
 let adminId
 let product
+const checkoutProof = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  'base64',
+)
+
+function createOrderRequest({ details, items, key, token, paymentMethod = 'bank_transfer', paymentOption = 'full_payment', reference = 'TEST-ORDER-REF' }) {
+  let orderRequest = request(app).post('/api/orders')
+    .set('Idempotency-Key', key)
+  if (token) orderRequest = orderRequest.set('Authorization', `Bearer ${token}`)
+  orderRequest = orderRequest
+    .field('customerDetails', JSON.stringify(details.customerDetails))
+    .field('shippingAddress', JSON.stringify(details.shippingAddress))
+    .field('items', JSON.stringify(items))
+    .field('paymentMethod', paymentMethod)
+    .field('paymentOption', paymentOption)
+  if (reference) orderRequest = orderRequest.field('reference', reference)
+  return orderRequest.attach('screenshot', checkoutProof, {
+    filename: 'checkout-proof.png',
+    contentType: 'image/png',
+  })
+}
 
 before(async () => {
   database = await MongoMemoryReplSet.create({ replSet: { count: 1 } })
@@ -57,6 +78,10 @@ before(async () => {
 })
 
 after(async () => {
+  const orders = await Order.find({ 'manualPayment.screenshotPath': { $exists: true } })
+    .select('+manualPayment.screenshotPath')
+    .lean()
+  await Promise.all(orders.map(order => fs.rm(order.manualPayment.screenshotPath, { force: true })))
   await mongoose.disconnect()
   await database?.stop()
 })
@@ -243,11 +268,7 @@ test('orders use database prices, retain pending payment, and restrict administr
     customerDetails: { name: 'Test Customer', email: 'customer@example.com', phone: '5551234567' },
     shippingAddress: { address: '123 Example Street', city: 'Brooklyn' },
   }
-  const submitOrder = (items, key, token) => {
-    let orderRequest = request(app).post('/api/orders').set('Idempotency-Key', key)
-    if (token) orderRequest = orderRequest.set('Authorization', `Bearer ${token}`)
-    return orderRequest.send({ ...details, items })
-  }
+  const submitOrder = (items, key, token) => createOrderRequest({ details, items, key, token })
 
   await request(app).get('/api/orders/my-orders').expect(401)
   await request(app).post('/api/orders')
@@ -268,6 +289,9 @@ test('orders use database prices, retain pending payment, and restrict administr
   assert.equal(guestOrder.shipping, 12)
   assert.equal(guestOrder.total, 62)
   assert.equal(guestOrder.paymentStatus, 'pending')
+  assert.ok(guestOrder.manualPayment.submittedAt)
+  assert.equal(guestOrder.manualPayment.reference, 'TEST-ORDER-REF')
+  assert.equal(Object.hasOwn(guestOrder.manualPayment, 'screenshotPath'), false)
   assert.equal(await Product.findById(product.id).then(result => result.stock), 8)
 
   const repeatedGuestOrder = await submitOrder(
@@ -441,6 +465,77 @@ test('orders use database prices, retain pending payment, and restrict administr
   assert.equal(confirmedCustomerOrder.deliveryDate.slice(0, 10), deliveryDate)
 })
 
+test('checkout accepts three- and four-character addresses and an omitted payment reference', async () => {
+  const testProduct = await Product.create({
+    slug: 'checkout-address-validation',
+    name: 'Checkout Address Test Bag',
+    description: 'A bag used to verify checkout validation.',
+    price: 25,
+    category: 'Crossbody Bags',
+    images: ['https://images.unsplash.com/photo-1564422170194-896b89110ef8'],
+    colors: ['Black'],
+    stock: 3,
+  })
+  const details = {
+    customerDetails: { name: 'Checkout Customer', email: 'checkout@example.com', phone: '5551234567' },
+    shippingAddress: { address: 'ABC', city: 'Brooklyn' },
+  }
+  const items = [{ productId: testProduct.slug, quantity: 1 }]
+  const threeCharacterAddress = await createOrderRequest({
+    details,
+    items,
+    key: 'checkout-address-three-001',
+    reference: '',
+  }).expect(201)
+  assert.equal(threeCharacterAddress.body.order.shippingAddress.address, 'ABC')
+  assert.equal(threeCharacterAddress.body.order.manualPayment.reference, undefined)
+  assert.equal(threeCharacterAddress.body.order.paymentStatus, 'pending')
+
+  const fourCharacterDetails = {
+    ...details,
+    shippingAddress: { ...details.shippingAddress, address: 'ABCD' },
+  }
+  const fourCharacterAddress = await createOrderRequest({
+    details: fourCharacterDetails,
+    items,
+    key: 'checkout-address-four-001',
+    reference: 'VALID-REFERENCE',
+    paymentOption: 'half_advance_on_delivery',
+  }).expect(201)
+  assert.equal(fourCharacterAddress.body.order.shippingAddress.address, 'ABCD')
+  assert.equal(fourCharacterAddress.body.order.manualPayment.reference, 'VALID-REFERENCE')
+  assert.equal(fourCharacterAddress.body.order.paymentOption, 'half_advance_on_delivery')
+  assert.equal(fourCharacterAddress.body.order.paymentStatus, 'pending')
+
+  const twoCharacterDetails = {
+    ...details,
+    shippingAddress: { ...details.shippingAddress, address: 'AB' },
+  }
+  await createOrderRequest({
+    details: twoCharacterDetails,
+    items,
+    key: 'checkout-address-two-001',
+  }).expect(400)
+
+  await request(app).post('/api/orders')
+    .set('Idempotency-Key', 'checkout-proof-required-001')
+    .field('customerDetails', JSON.stringify(details.customerDetails))
+    .field('shippingAddress', JSON.stringify(details.shippingAddress))
+    .field('items', JSON.stringify(items))
+    .field('paymentOption', 'full_payment')
+    .expect(400)
+
+  const validationOrderKeys = [
+    'checkout-address-three-001',
+    'checkout-address-four-001',
+  ]
+  const validationOrders = await Order.find({ idempotencyKey: { $in: validationOrderKeys } })
+    .select('+manualPayment.screenshotPath')
+  await Promise.all(validationOrders.map(order => fs.rm(order.manualPayment.screenshotPath, { force: true })))
+  await Order.deleteMany({ idempotencyKey: { $in: validationOrderKeys } })
+  await Product.deleteOne({ _id: testProduct._id })
+})
+
 test('admin APIs expose real metrics and protect customer, category, and inventory data', async () => {
   await request(app).get('/api/admin/dashboard').expect(401)
   await request(app).get('/api/admin/customers').set('Authorization', `Bearer ${customerToken}`).expect(403)
@@ -536,9 +631,12 @@ test('manual payment settings preserve bank transfer and enable configured mobil
     shippingAddress: { address: '123 Example Street', city: 'Brooklyn' },
     items: [{ productId: mobileProduct.slug, quantity: 1 }],
   }
-  const unconfiguredAttempt = await request(app).post('/api/orders')
-    .set('Idempotency-Key', 'mobile-unconfigured-attempt-01')
-    .send({ ...orderDetails, paymentMethod: 'mobile_money' }).expect(409)
+  const unconfiguredAttempt = await createOrderRequest({
+    details: orderDetails,
+    items: orderDetails.items,
+    key: 'mobile-unconfigured-attempt-01',
+    paymentMethod: 'mobile_money',
+  }).expect(409)
   assert.match(unconfiguredAttempt.body.message, /not configured/i)
   assert.equal(await Product.findById(mobileProduct.id).then(result => result.stock), 3)
 
@@ -579,15 +677,20 @@ test('manual payment settings preserve bank transfer and enable configured mobil
   const preservedSettings = await request(app).get(paymentSettingsUrl).expect(200)
   assert.equal(preservedSettings.body.payment.mobileMoney.provider, payment.mobileMoney.provider)
 
-  const bankOrder = await request(app).post('/api/orders')
-    .set('Idempotency-Key', 'manual-bank-payment-test-01')
-    .send(orderDetails).expect(201)
+  const bankOrder = await createOrderRequest({
+    details: orderDetails,
+    items: orderDetails.items,
+    key: 'manual-bank-payment-test-01',
+  }).expect(201)
   assert.equal(bankOrder.body.order.manualPayment.method, 'bank_transfer')
   assert.equal(bankOrder.body.order.paymentStatus, 'pending')
   assert.equal(bankOrder.body.order.orderStatus, 'pending')
-  await request(app).post('/api/orders')
-    .set('Idempotency-Key', 'manual-bank-payment-test-01')
-    .send({ ...orderDetails, paymentMethod: 'mobile_money' }).expect(409)
+  await createOrderRequest({
+    details: orderDetails,
+    items: orderDetails.items,
+    key: 'manual-bank-payment-test-01',
+    paymentMethod: 'mobile_money',
+  }).expect(409)
 
   const mobileOnlySettings = await request(app).put(adminSettingsUrl)
     .set('Authorization', `Bearer ${adminToken}`)
@@ -601,24 +704,17 @@ test('manual payment settings preserve bank transfer and enable configured mobil
   assert.equal(mobileOnlySettings.body.payment.bankName, '')
   assert.equal(mobileOnlySettings.body.payment.mobileMoney.provider, payment.mobileMoney.provider)
 
-  const mobileOrder = await request(app).post('/api/orders')
-    .set('Idempotency-Key', 'manual-mobile-payment-test-01')
-    .send({ ...orderDetails, paymentMethod: 'mobile_money' }).expect(201)
+  const mobileOrder = await createOrderRequest({
+    details: orderDetails,
+    items: orderDetails.items,
+    key: 'manual-mobile-payment-test-01',
+    paymentMethod: 'mobile_money',
+  }).expect(201)
   assert.equal(mobileOrder.body.order.manualPayment.method, 'mobile_money')
   assert.equal(mobileOrder.body.order.paymentStatus, 'pending')
   assert.equal(mobileOrder.body.order.orderStatus, 'pending')
 
-  const proofImage = Buffer.from(
-    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
-    'base64',
-  )
   const proofUrl = `/api/orders/${mobileOrder.body.order._id}/payment-proof`
-  await request(app).post(proofUrl)
-    .field('reference', 'TEST-MOBILE-PROOF')
-    .field('amount', mobileOrder.body.order.total)
-    .field('email', orderDetails.customerDetails.email)
-    .attach('screenshot', proofImage, { filename: 'payment-proof.png', contentType: 'image/png' })
-    .expect(200)
   const orderWithProof = await Order.findById(mobileOrder.body.order._id)
     .select('+manualPayment.screenshotPath')
   try {
@@ -628,7 +724,7 @@ test('manual payment settings preserve bank transfer and enable configured mobil
     const viewedProof = await request(app).get(proofUrl)
       .set('Authorization', `Bearer ${adminToken}`).expect(200)
     assert.match(viewedProof.headers['content-type'], /^image\/png/)
-    assert.deepEqual(viewedProof.body, proofImage)
+    assert.deepEqual(viewedProof.body, checkoutProof)
   } finally {
     await fs.rm(orderWithProof.manualPayment.screenshotPath, { force: true })
   }
@@ -663,16 +759,14 @@ test('full and split payment arrangements validate amounts and collect delivery 
     shippingAddress: { address: '123 Payment Street', city: 'Addis Ababa' },
     items: [{ productId: splitProduct.slug, quantity: 1 }],
   }
-  const createOrder = (key, paymentOption, token) => {
-    let orderRequest = request(app).post('/api/orders')
-      .set('Idempotency-Key', key)
-    if (token) orderRequest = orderRequest.set('Authorization', `Bearer ${token}`)
-    return orderRequest.send({ ...details, paymentOption })
-  }
-  const proofImage = Buffer.from(
-    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
-    'base64',
-  )
+  const createOrder = (key, paymentOption, token) => createOrderRequest({
+    details,
+    items: details.items,
+    key,
+    token,
+    paymentOption,
+    reference: paymentOption === 'half_advance_on_delivery' ? '' : 'TEST-FULL-PROOF',
+  })
   const futureDelivery = new Date()
   futureDelivery.setUTCDate(futureDelivery.getUTCDate() + 3)
   const deliveryDate = futureDelivery.toISOString().slice(0, 10)
@@ -684,43 +778,34 @@ test('full and split payment arrangements validate amounts and collect delivery 
   assert.equal(fullOrder.balanceDue, 0)
   await createOrder('full-payment-arrangement-01', 'half_advance_on_delivery').expect(409)
   const fullProofUrl = `/api/orders/${fullOrder._id}/payment-proof`
-  await request(app).post(fullProofUrl)
-    .field('reference', 'TEST-FULL-PROOF')
-    .field('amount', '22.00')
-    .field('email', details.customerDetails.email)
-    .attach('screenshot', proofImage, { filename: 'full-payment-proof.png', contentType: 'image/png' })
-    .expect(409)
-  await request(app).post(fullProofUrl)
-    .field('reference', 'TEST-FULL-PROOF')
-    .field('amount', '22.02')
-    .field('email', details.customerDetails.email)
-    .attach('screenshot', proofImage, { filename: 'full-excess-payment-proof.png', contentType: 'image/png' })
-    .expect(409)
-  await request(app).post(fullProofUrl)
-    .field('reference', 'TEST-FULL-PROOF')
-    .field('amount', '22.011')
-    .field('email', details.customerDetails.email)
-    .attach('screenshot', proofImage, { filename: 'full-invalid-payment-proof.png', contentType: 'image/png' })
-    .expect(400)
-  await request(app).post(fullProofUrl)
-    .field('reference', 'TEST-FULL-PROOF')
-    .field('amount', '22.01')
-    .field('email', details.customerDetails.email)
-    .attach('screenshot', proofImage, { filename: 'full-payment-proof.png', contentType: 'image/png' })
-    .expect(200)
   await request(app).put(`/api/orders/${fullOrder._id}/payment/reject`)
     .set('Authorization', `Bearer ${adminToken}`).expect(200)
+  await request(app).post(fullProofUrl)
+    .field('amount', '22.00')
+    .field('email', details.customerDetails.email)
+    .attach('screenshot', checkoutProof, { filename: 'full-underpayment-proof.png', contentType: 'image/png' })
+    .expect(409)
+  await request(app).post(fullProofUrl)
+    .field('amount', '22.02')
+    .field('email', details.customerDetails.email)
+    .attach('screenshot', checkoutProof, { filename: 'full-overpayment-proof.png', contentType: 'image/png' })
+    .expect(409)
+  await request(app).post(fullProofUrl)
+    .field('amount', '22.011')
+    .field('email', details.customerDetails.email)
+    .attach('screenshot', checkoutProof, { filename: 'full-invalid-payment-proof.png', contentType: 'image/png' })
+    .expect(400)
   await request(app).post(fullProofUrl)
     .field('reference', 'TEST-FULL-PROOF-RETRY')
     .field('amount', '22.01')
     .field('email', details.customerDetails.email)
-    .attach('screenshot', proofImage, { filename: 'full-payment-retry-proof.png', contentType: 'image/png' })
+    .attach('screenshot', checkoutProof, { filename: 'full-payment-retry-proof.png', contentType: 'image/png' })
     .expect(200)
   await request(app).post(fullProofUrl)
     .field('reference', 'DUPLICATE-FULL-PROOF')
     .field('amount', '22.01')
     .field('email', details.customerDetails.email)
-    .attach('screenshot', proofImage, { filename: 'duplicate-full-payment-proof.png', contentType: 'image/png' })
+    .attach('screenshot', checkoutProof, { filename: 'duplicate-full-payment-proof.png', contentType: 'image/png' })
     .expect(409)
   await request(app).put(`/api/orders/${fullOrder._id}/payment/approve`).expect(401)
   await request(app).put(`/api/orders/${fullOrder._id}/payment/approve`)
@@ -748,16 +833,15 @@ test('full and split payment arrangements validate amounts and collect delivery 
   const splitProofUrl = `/api/orders/${splitOrder._id}/payment-proof`
   await request(app).post(splitProofUrl)
     .set('Authorization', `Bearer ${customerToken}`)
-    .field('reference', 'TEST-SPLIT-PROOF')
     .field('amount', '11.00')
-    .attach('screenshot', proofImage, { filename: 'split-wrong-amount.png', contentType: 'image/png' })
+    .attach('screenshot', checkoutProof, { filename: 'split-wrong-amount.png', contentType: 'image/png' })
     .expect(409)
   await request(app).post(splitProofUrl)
     .set('Authorization', `Bearer ${customerToken}`)
     .field('reference', 'TEST-SPLIT-PROOF')
     .field('amount', '11.01')
-    .attach('screenshot', proofImage, { filename: 'split-payment-proof.png', contentType: 'image/png' })
-    .expect(200)
+    .attach('screenshot', checkoutProof, { filename: 'split-payment-proof.png', contentType: 'image/png' })
+    .expect(409)
   const stillPendingSplit = await Order.findById(splitOrder._id)
   assert.equal(stillPendingSplit.paymentStatus, 'pending')
   assert.equal(stillPendingSplit.orderStatus, 'pending')
@@ -800,6 +884,10 @@ test('full and split payment arrangements validate amounts and collect delivery 
     .set('Authorization', `Bearer ${adminToken}`).expect(200)
   const listedCollection = recordedCollection.body.orders.find(order => order._id === splitOrder._id)
   assert.equal(listedCollection.deliveryPayment.collectedBy.name, 'Store Admin')
+  const fullyPaidHistory = await request(app)
+    .get('/api/orders?paymentStatus=paid&paymentOption=half_advance_on_delivery&search=payment@example.com')
+    .set('Authorization', `Bearer ${adminToken}`).expect(200)
+  assert.deepEqual(fullyPaidHistory.body.orders.map(order => order._id), [splitOrder._id])
   await request(app).put(collectionUrl)
     .set('Authorization', `Bearer ${adminToken}`).send({ amount: 11 }).expect(409)
 
@@ -807,13 +895,6 @@ test('full and split payment arrangements validate amounts and collect delivery 
     'split-payment-refusal-01',
     'half_advance_on_delivery',
   ).expect(201)).body.order
-  const refusedProofUrl = `/api/orders/${refusedOrder._id}/payment-proof`
-  await request(app).post(refusedProofUrl)
-    .field('reference', 'TEST-REFUSED-PROOF')
-    .field('amount', '11.01')
-    .field('email', details.customerDetails.email)
-    .attach('screenshot', proofImage, { filename: 'refused-payment-proof.png', contentType: 'image/png' })
-    .expect(200)
   await request(app).put(`/api/orders/${refusedOrder._id}/payment/approve`)
     .set('Authorization', `Bearer ${adminToken}`).expect(200)
   await request(app).put(`/api/orders/${refusedOrder._id}/confirm`)
@@ -837,13 +918,6 @@ test('full and split payment arrangements validate amounts and collect delivery 
     'split-payment-cancellation-01',
     'half_advance_on_delivery',
   ).expect(201)).body.order
-  const cancelledProofUrl = `/api/orders/${cancelledOrder._id}/payment-proof`
-  await request(app).post(cancelledProofUrl)
-    .field('reference', 'TEST-CANCELLED-PROOF')
-    .field('amount', '11.01')
-    .field('email', details.customerDetails.email)
-    .attach('screenshot', proofImage, { filename: 'cancelled-payment-proof.png', contentType: 'image/png' })
-    .expect(200)
   await request(app).put(`/api/orders/${cancelledOrder._id}/payment/approve`)
     .set('Authorization', `Bearer ${adminToken}`).expect(200)
   await request(app).put(`/api/orders/${cancelledOrder._id}/confirm`)
@@ -859,4 +933,26 @@ test('full and split payment arrangements validate amounts and collect delivery 
     const savedOrder = await Order.findById(orderId).select('+manualPayment.screenshotPath')
     await fs.rm(savedOrder.manualPayment.screenshotPath, { force: true })
   }
+})
+
+test('admins can clear order and payment history by archiving all active records', async () => {
+  const activeCount = await Order.countDocuments({ archivedAt: null })
+  assert.ok(activeCount > 0)
+  await request(app).put('/api/orders/archive-all').expect(401)
+  await request(app).put('/api/orders/archive-all')
+    .set('Authorization', `Bearer ${customerToken}`).expect(403)
+
+  const cleared = await request(app).put('/api/orders/archive-all')
+    .set('Authorization', `Bearer ${adminToken}`).expect(200)
+  assert.equal(cleared.body.archivedCount, activeCount)
+  assert.equal(await Order.countDocuments({ archivedAt: null }), 0)
+
+  const archived = await request(app).get('/api/orders?archived=true&limit=100')
+    .set('Authorization', `Bearer ${adminToken}`).expect(200)
+  assert.ok(archived.body.pagination.total >= activeCount)
+  const restoredId = archived.body.orders[0]._id
+  await request(app).put(`/api/orders/${restoredId}/archive`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ archived: false }).expect(200)
+  assert.equal(await Order.countDocuments({ archivedAt: null }), 1)
+  assert.ok(await Order.exists({ _id: restoredId }))
 })

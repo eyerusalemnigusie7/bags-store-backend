@@ -62,15 +62,17 @@ function getRequestFingerprint(request) {
     shippingAddress: request.body.shippingAddress,
     items: request.body.items,
     paymentMethod: request.body.paymentMethod || 'bank_transfer',
-    paymentOption: request.body.paymentOption || 'full_payment',
+    paymentOption: request.body.paymentOption,
+    paymentReference: request.body.reference?.trim() || null,
   }
   return createHash('sha256').update(JSON.stringify(fingerprintData)).digest('hex')
 }
 
-async function respondWithExistingOrder(response, idempotencyKey, fingerprint) {
+async function respondWithExistingOrder(response, idempotencyKey, fingerprint, uploadedProofPath) {
   const existingOrder = await Order.findOne({ idempotencyKey }).select('+requestFingerprint').lean()
   if (!existingOrder) return false
 
+  await removePaymentProof(uploadedProofPath)
   if (existingOrder.requestFingerprint !== fingerprint) {
     response.status(409).json({ message: 'This Idempotency-Key was already used for a different order.' })
     return true
@@ -89,23 +91,25 @@ function isTransactionUnavailable(error) {
 export async function createOrder(request, response) {
   const idempotencyKey = request.idempotencyKey
   const fingerprint = getRequestFingerprint(request)
-  if (await respondWithExistingOrder(response, idempotencyKey, fingerprint)) return
+  if (await respondWithExistingOrder(response, idempotencyKey, fingerprint, request.file?.path)) return
   const paymentMethod = request.body.paymentMethod || 'bank_transfer'
   if (paymentMethod === 'mobile_money') {
     const settings = await StoreSettings.findOne({ singleton: 'bagora' }).select('mobileMoney').lean()
     const mobileMoney = settings?.mobileMoney
     if (!mobileMoney?.provider || !mobileMoney.accountName || !mobileMoney.phoneNumber) {
+      await removePaymentProof(request.file?.path)
       return response.status(409).json({ message: 'Mobile money payment is not configured.' })
     }
   }
 
   const identifiers = [...new Set(request.body.items.map(item => item.productId))]
   const query = { $or: identifiers.flatMap(productId => productLookup(productId).$or) }
-  const session = await mongoose.startSession()
+  let session
   let order
   let transactionError
 
   try {
+    session = await mongoose.startSession()
     await session.withTransaction(async () => {
       const inventory = await Product.find(query).session(session)
       const byIdentifier = new Map()
@@ -156,6 +160,7 @@ export async function createOrder(request, response) {
       const advanceCents = request.body.paymentOption === SPLIT_PAYMENT_OPTION
         ? Math.round(totalCents / 2)
         : totalCents
+      if (!request.file) throw new OrderCreationError(400, 'Upload a screenshot of the transfer.')
       const orderData = {
         ...(request.user ? { user: request.user._id } : {}),
         idempotencyKey,
@@ -167,10 +172,17 @@ export async function createOrder(request, response) {
         shipping,
         total,
         currency: 'ETB',
-        paymentOption: request.body.paymentOption || 'full_payment',
+        paymentOption: request.body.paymentOption,
         advanceAmount: advanceCents / 100,
         balanceDue: (totalCents - advanceCents) / 100,
-        manualPayment: { method: paymentMethod },
+        manualPayment: {
+          method: paymentMethod,
+          ...(request.body.reference?.trim() ? { reference: request.body.reference.trim() } : {}),
+          amountSubmitted: advanceCents / 100,
+          screenshotPath: request.file.path,
+          screenshotMimeType: request.file.mimetype,
+          submittedAt: new Date(),
+        },
       }
       const [createdOrder] = await Order.create([orderData], { session })
       order = createdOrder
@@ -178,13 +190,14 @@ export async function createOrder(request, response) {
   } catch (error) {
     transactionError = error
   } finally {
-    await session.endSession()
+    await session?.endSession()
   }
 
   if (transactionError) {
     if (transactionError.code === 11000 || transactionError instanceof OrderCreationError && transactionError.status === 409) {
-      if (await respondWithExistingOrder(response, idempotencyKey, fingerprint)) return
+      if (await respondWithExistingOrder(response, idempotencyKey, fingerprint, request.file?.path)) return
     }
+    await removePaymentProof(request.file?.path)
     if (transactionError instanceof OrderCreationError) {
       return response.status(transactionError.status).json({ message: transactionError.message })
     }
@@ -199,6 +212,8 @@ export async function createOrder(request, response) {
   const responseOrder = order.toObject()
   delete responseOrder.idempotencyKey
   delete responseOrder.requestFingerprint
+  delete responseOrder.manualPayment?.screenshotPath
+  delete responseOrder.manualPayment?.screenshotMimeType
   return response.status(201).json({ order: responseOrder })
 }
 
@@ -216,6 +231,7 @@ export async function listAllOrders(request, response) {
   filter.archivedAt = request.query.archived === 'true' ? { $ne: null } : null
   if (request.query.orderStatus) filter.orderStatus = request.query.orderStatus
   if (request.query.paymentStatus) filter.paymentStatus = request.query.paymentStatus
+  if (request.query.paymentOption) filter.paymentOption = request.query.paymentOption
   const startDate = request.query.startDate ? new Date(request.query.startDate) : null
   const endDate = request.query.endDate ? new Date(request.query.endDate) : null
   if (startDate && endDate && startDate > endDate) {
@@ -297,6 +313,14 @@ export async function archiveOrders(request, response) {
   return response.json({ archivedCount: result.modifiedCount })
 }
 
+export async function archiveAllOrders(request, response) {
+  const result = await Order.updateMany(
+    { archivedAt: null },
+    { $set: { archivedAt: new Date(), archivedBy: request.user._id } },
+  )
+  return response.json({ archivedCount: result.modifiedCount })
+}
+
 export async function updateOrderStatus(request, response) {
   const order = await Order.findById(request.params.id)
   if (!order) return response.status(404).json({ message: 'We could not find that order.' })
@@ -372,7 +396,7 @@ export async function submitManualPaymentProof(request, response) {
 export async function approveManualPayment(request, response) {
   const order = await Order.findById(request.params.id).select('+manualPayment.screenshotPath')
   if (!order) return response.status(404).json({ message: 'We could not find that order.' })
-  if (!order.manualPayment?.reference || !order.manualPayment?.screenshotPath || order.paymentStatus !== 'pending') {
+  if (!order.manualPayment?.screenshotPath || !order.manualPayment?.submittedAt || order.paymentStatus !== 'pending') {
     return response.status(409).json({ message: 'The customer must submit payment proof first.' })
   }
   order.manualPayment.amountReceived = expectedAdvanceAmount(order)
