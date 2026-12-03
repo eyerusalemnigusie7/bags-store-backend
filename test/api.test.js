@@ -112,6 +112,7 @@ test('CORS allows the checkout idempotency header only for configured origins', 
   assert.equal(disallowedOrigin.headers['access-control-allow-origin'], undefined)
 })
 
+
 test('catalog reads, searches, filters, sorts, and validates identifiers', async () => {
   const all = await request(app).get('/api/products').expect(200)
   assert.equal(all.body.products.length, 2)
