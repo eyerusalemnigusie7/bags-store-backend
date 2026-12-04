@@ -4,7 +4,7 @@ import User from '../models/User.js'
 import { getJwtSecret } from '../config/settings.js'
 
 function createToken(user) {
-  return jwt.sign({ sub: user.id }, getJwtSecret(), {
+  return jwt.sign({ sub: user.id, tokenVersion: user.tokenVersion ?? 0 }, getJwtSecret(), {
     algorithm: 'HS256',
     expiresIn: process.env.JWT_EXPIRES_IN || '7d',
   })
@@ -33,4 +33,22 @@ export async function login(request, response) {
 
 export async function getCurrentUser(request, response) {
   return response.json({ user: publicUser(request.user) })
+}
+
+export async function updateCurrentUser(request, response) {
+  const user = await User.findById(request.user.id).select('+password')
+  if (!user) return response.status(401).json({ message: 'This account is no longer available.' })
+  if (!(await bcrypt.compare(request.body.currentPassword, user.password))) {
+    return response.status(403).json({ message: 'Your current password is incorrect.' })
+  }
+
+  if (request.body.name !== undefined) user.name = request.body.name
+  if (request.body.email !== undefined) user.email = request.body.email
+  if (request.body.newPassword !== undefined) {
+    user.password = request.body.newPassword
+    user.tokenVersion = (user.tokenVersion ?? 0) + 1
+  }
+
+  await user.save()
+  return response.json({ token: createToken(user), user: publicUser(user) })
 }

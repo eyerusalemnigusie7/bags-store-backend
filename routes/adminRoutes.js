@@ -9,6 +9,7 @@ import {
   updateInventory,
   updatePaymentSettings,
 } from '../controllers/adminController.js'
+import { updateCurrentUser } from '../controllers/authController.js'
 import Category from '../models/Category.js'
 import { requireAdmin, requireAuth } from '../middleware/authMiddleware.js'
 import asyncHandler from '../middleware/asyncHandler.js'
@@ -20,6 +21,27 @@ export function registerAdminRoutes(router) {
   router.use(requireAuth, requireAdmin)
   router.get('/dashboard', asyncHandler(getDashboard))
   router.get('/settings', asyncHandler(getAdminSettings))
+  router.put('/account',
+    body('currentPassword').isString().notEmpty().withMessage('Enter your current password.')
+      .bail()
+      .custom(value => Buffer.byteLength(value, 'utf8') <= 72)
+      .withMessage('Current password must not exceed 72 bytes.')
+      .bail()
+      .custom((_, { req }) => ['name', 'email', 'newPassword'].some(field => Object.hasOwn(req.body || {}, field)))
+      .withMessage('Provide account details or a new password to update.'),
+    body('name').optional().isString().withMessage('Name must be text.')
+      .bail().trim().isLength({ min: 2, max: 80 }).withMessage('Name must contain between 2 and 80 characters.'),
+    body('email').optional().isString().withMessage('Email must be text.')
+      .bail().trim().isEmail().withMessage('Enter a valid email address.')
+      .normalizeEmail({ gmail_remove_dots: false }),
+    body('newPassword').optional().isString().isLength({ min: 8, max: 72 })
+      .withMessage('New password must contain between 8 and 72 characters.')
+      .bail()
+      .custom(value => Buffer.byteLength(value, 'utf8') <= 72)
+      .withMessage('New password must not exceed 72 bytes.'),
+    validateRequest,
+    asyncHandler(updateCurrentUser),
+  )
   router.put('/payment-settings',
     body('bankName').optional({ checkFalsy: true }).isString().trim().isLength({ min: 2, max: 120 }),
     body('accountName').optional({ checkFalsy: true }).isString().trim().isLength({ min: 2, max: 120 }),

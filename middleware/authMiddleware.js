@@ -11,8 +11,11 @@ export async function requireAuth(request, response, next) {
 
   try {
     const payload = jwt.verify(token, getJwtSecret(), { algorithms: ['HS256'] })
-    const user = await User.findById(payload.sub).select('_id name email role')
+    const user = await User.findById(payload.sub).select('_id name email role tokenVersion')
     if (!user) return response.status(401).json({ message: 'This account is no longer available.' })
+    if ((payload.tokenVersion ?? 0) !== (user.tokenVersion ?? 0)) {
+      return response.status(401).json({ message: 'Your password changed. Please sign in again.' })
+    }
     request.user = user
     return next()
   } catch (error) {

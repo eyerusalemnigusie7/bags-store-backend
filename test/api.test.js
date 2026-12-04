@@ -169,6 +169,58 @@ test('registration, login, and authenticated profile never expose stored passwor
   await request(app).get('/api/auth/me').set('Authorization', `Bearer ${customerToken}`).expect(200)
 })
 
+test('administrator account updates require reauthentication and revoke old sessions after password changes', async () => {
+  const admin = await User.create({
+    name: 'Account Admin',
+    email: 'account-admin@example.com',
+    password: 'account-password-1',
+    role: 'admin',
+  })
+  const login = await request(app).post('/api/auth/login')
+    .send({ email: admin.email, password: 'account-password-1' }).expect(200)
+
+  await request(app).put('/api/admin/account')
+    .set('Authorization', `Bearer ${customerToken}`)
+    .send({ name: 'Customer Attempt', currentPassword: 'secure-password-1' })
+    .expect(403)
+
+  await request(app).put('/api/admin/account')
+    .set('Authorization', `Bearer ${login.body.token}`)
+    .send({ name: 'Changed Name', currentPassword: 'incorrect-password' })
+    .expect(403)
+
+  const profile = await request(app).put('/api/admin/account')
+    .set('Authorization', `Bearer ${login.body.token}`)
+    .send({
+      name: 'Updated Account Admin',
+      email: 'updated-admin@example.com',
+      currentPassword: 'account-password-1',
+      role: 'customer',
+    })
+    .expect(200)
+  assert.equal(profile.body.user.name, 'Updated Account Admin')
+  assert.equal(profile.body.user.email, 'updated-admin@example.com')
+  assert.equal(profile.body.user.role, 'admin')
+  assert.equal(Object.hasOwn(profile.body.user, 'password'), false)
+  await request(app).get('/api/auth/me')
+    .set('Authorization', `Bearer ${profile.body.token}`).expect(200)
+
+  const password = await request(app).put('/api/admin/account')
+    .set('Authorization', `Bearer ${profile.body.token}`)
+    .send({ currentPassword: 'account-password-1', newPassword: 'account-password-2' })
+    .expect(200)
+  await request(app).get('/api/auth/me')
+    .set('Authorization', `Bearer ${login.body.token}`).expect(401)
+  await request(app).get('/api/auth/me')
+    .set('Authorization', `Bearer ${profile.body.token}`).expect(401)
+  await request(app).get('/api/auth/me')
+    .set('Authorization', `Bearer ${password.body.token}`).expect(200)
+  await request(app).post('/api/auth/login')
+    .send({ email: 'updated-admin@example.com', password: 'account-password-1' }).expect(401)
+  await request(app).post('/api/auth/login')
+    .send({ email: 'updated-admin@example.com', password: 'account-password-2' }).expect(200)
+})
+
 test('product mutations require an administrator and validate product data', async () => {
   await request(app).post('/api/products').send({}).expect(401)
   await request(app).post('/api/products').set('Authorization', `Bearer ${customerToken}`).send({}).expect(403)
