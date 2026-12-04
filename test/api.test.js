@@ -15,6 +15,12 @@ import User from '../models/User.js'
 process.env.JWT_SECRET = 'test-secret-that-is-long-enough-for-jwt-signing'
 process.env.SHIPPING_FEE = '12'
 process.env.FREE_SHIPPING_THRESHOLD = '150'
+const testAllowedOrigins = new Set(
+  (process.env.CLIENT_ORIGIN || 'http://localhost:5173,http://127.0.0.1:5173')
+    .split(',').map(origin => origin.trim()).filter(Boolean),
+)
+testAllowedOrigins.add('https://bagora-online.netlify.app')
+process.env.CLIENT_ORIGIN = [...testAllowedOrigins].join(',')
 
 let database
 let app
@@ -86,19 +92,34 @@ after(async () => {
   await database?.stop()
 })
 
-test('CORS allows the checkout idempotency header only for configured origins', async () => {
-  const configuredOrigin = (process.env.CLIENT_ORIGIN || 'http://localhost:5173,http://127.0.0.1:5173')
+test('CORS handles Netlify auth and checkout preflights with the required headers', async () => {
+  const origin = 'https://bagora-online.netlify.app'
+  for (const route of ['/api/auth/login', '/api/auth/register', '/api/orders']) {
+    const response = await request(app)
+      .options(route)
+      .set('Origin', origin)
+      .set('Access-Control-Request-Method', 'POST')
+      .set('Access-Control-Request-Headers', 'authorization,content-type,idempotency-key')
+      .expect(204)
+
+    assert.equal(response.headers['access-control-allow-origin'], origin)
+    assert.match(response.headers['access-control-allow-methods'], /POST/)
+    assert.equal(response.headers['access-control-allow-credentials'], undefined)
+    const responseHeaders = response.headers['access-control-allow-headers'].toLowerCase().split(/,\s*/)
+    assert.deepEqual(responseHeaders.sort(), ['authorization', 'content-type', 'idempotency-key'])
+  }
+
+  const configuredOrigin = (process.env.CLIENT_ORIGIN || '')
     .split(',').map(origin => origin.trim()).filter(Boolean)[0]
   assert.ok(configuredOrigin)
-
   const allowedResponse = await request(app)
     .options('/api/orders')
     .set('Origin', configuredOrigin)
     .set('Access-Control-Request-Method', 'POST')
     .set('Access-Control-Request-Headers', 'authorization,content-type,idempotency-key')
     .expect(204)
-
   assert.equal(allowedResponse.headers['access-control-allow-origin'], configuredOrigin)
+
   const responseHeaders = allowedResponse.headers['access-control-allow-headers'].toLowerCase().split(/,\s*/)
   assert.deepEqual(responseHeaders.sort(), ['authorization', 'content-type', 'idempotency-key'])
 
