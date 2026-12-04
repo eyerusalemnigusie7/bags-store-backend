@@ -35,7 +35,7 @@ export async function sendOrderAcceptedEmail(order) {
       'Your order has been reviewed and accepted by our team.',
       'Your order is now confirmed.',
       '',
-      `Order number: ${{order._id}}`,
+      `Order number: ${order._id}`,
       `Customer: ${order.customerDetails.name}`,
       '',
       'Ordered products:',
