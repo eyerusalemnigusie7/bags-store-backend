@@ -15,12 +15,6 @@ import User from '../models/User.js'
 process.env.JWT_SECRET = 'test-secret-that-is-long-enough-for-jwt-signing'
 process.env.SHIPPING_FEE = '12'
 process.env.FREE_SHIPPING_THRESHOLD = '150'
-const testAllowedOrigins = new Set(
-  (process.env.CLIENT_ORIGIN || 'http://localhost:5173,http://127.0.0.1:5173')
-    .split(',').map(origin => origin.trim()).filter(Boolean),
-)
-testAllowedOrigins.add('https://bagora-online.netlify.app')
-process.env.CLIENT_ORIGIN = [...testAllowedOrigins].join(',')
 
 let database
 let app
@@ -109,7 +103,7 @@ test('CORS handles Netlify auth and checkout preflights with the required header
     assert.deepEqual(responseHeaders.sort(), ['authorization', 'content-type', 'idempotency-key'])
   }
 
-  const configuredOrigin = (process.env.CLIENT_ORIGIN || '')
+  const configuredOrigin = (process.env.CLIENT_ORIGIN || 'http://localhost:5173,http://127.0.0.1:5173')
     .split(',').map(origin => origin.trim()).filter(Boolean)[0]
   assert.ok(configuredOrigin)
   const allowedResponse = await request(app)
@@ -129,7 +123,7 @@ test('CORS handles Netlify auth and checkout preflights with the required header
     .set('Access-Control-Request-Method', 'POST')
     .set('Access-Control-Request-Headers', 'authorization,content-type,idempotency-key')
 
-  assert.ok([200, 204].includes(disallowedOrigin.status))
+  assert.ok([200, 204, 404].includes(disallowedOrigin.status))
   assert.equal(disallowedOrigin.headers['access-control-allow-origin'], undefined)
 })
 

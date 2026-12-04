@@ -11,10 +11,13 @@ import { registerContentRoutes } from './routes/contentRoutes.js'
 
 export function createApp() {
   const app = express()
-  const allowedOrigins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173,http://127.0.0.1:5173')
-    .split(',').map(origin => origin.trim()).filter(Boolean)
+  const allowedOrigins = new Set([
+    ...(process.env.CLIENT_ORIGIN || 'http://localhost:5173,http://127.0.0.1:5173')
+      .split(',').map(origin => origin.trim()).filter(Boolean),
+    'https://bagora-online.netlify.app',
+  ])
   const corsOptions = {
-    origin: (origin, callback) => callback(null, !origin || allowedOrigins.includes(origin)),
+    origin: (origin, callback) => callback(null, !origin || allowedOrigins.has(origin)),
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key'],
     credentials: false,
